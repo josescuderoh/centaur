@@ -4,11 +4,11 @@ use std::process::{Child, ChildStdin, Command as ProcessCommand};
 use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
-use codex_app_server_protocol::{ThreadStartParams, Turn, UserInput};
 use serde_json::Value;
 use uuid::Uuid;
 
 use crate::error::Result;
+use crate::protocol::{ThreadStartParams, Turn, UserInput};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HarnessKind {
@@ -16,6 +16,7 @@ pub enum HarnessKind {
     ClaudeCode,
     Amp,
     Pi,
+    Omp,
 }
 
 pub struct ThreadState {
@@ -72,6 +73,10 @@ pub trait HarnessServer {
     fn default_model(&self) -> String;
     fn default_model_provider(&self) -> &'static str;
     fn command_for_turn(&self, state: &ThreadState) -> ProcessCommand;
+    /// Initializes a freshly spawned process. No startup I/O by default.
+    fn on_process_start(&self, _state: &ThreadState, _process: &mut HarnessChild) -> Result<()> {
+        Ok(())
+    }
     /// Whether a turn whose model differs from the running process's restarts
     /// the process with the new model. Off by default: the process keeps the
     /// model it started with.
@@ -85,7 +90,20 @@ pub trait HarnessServer {
         Ok(())
     }
     fn stdin_for_turn(&self, input: &[UserInput]) -> Result<Vec<u8>>;
-    fn stdin_for_steer(&self, input: &[UserInput]) -> Result<Vec<u8>> {
+    /// Whether a steer is written to the running harness as it arrives
+    /// (`stdin_for_steer`), for the harness to fold into its work and answer
+    /// within its native turn. Otherwise the steer waits for the native turn
+    /// to end and is sent as the next one, which continues the same turn.
+    fn steers_mid_turn(&self) -> bool {
+        false
+    }
+    /// Stdin that steers the running native turn. The normalizer lets the
+    /// harness track a steer it must see answered before the turn may end.
+    fn stdin_for_steer(
+        &self,
+        _normalizer: &mut Self::EventNormalizer,
+        input: &[UserInput],
+    ) -> Result<Vec<u8>> {
         self.stdin_for_turn(input)
     }
     /// Normalizes a requested reasoning effort to a level this harness applies

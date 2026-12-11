@@ -7,7 +7,8 @@ sandbox assignment and recovery, execution serialization, workflow state,
 service authentication, and control-plane telemetry. Postgres is the source of
 truth; process-local maps and attach streams are recoverable caches.
 
-Important crate boundaries:
+Its crates live in the repository-root `crates/` directory and build in the
+repository-wide Cargo workspace. Important crate boundaries:
 
 - `centaur-api-server`: HTTP routes, middleware, startup, health, and metrics.
 - `centaur-session-core`: shared session types and backend-neutral contracts.
@@ -15,12 +16,10 @@ Important crate boundaries:
 - `centaur-session-sqlx`: persistence and embedded SQLx migrations.
 - `centaur-sandbox-*`: backend-neutral sandbox contract and implementations.
 - `centaur-workflows`: durable workflow scheduling and state, built on the
-  shared `crates/absurd-sdk` library.
+  shared `absurd-sdk` crate.
 - `centaur-iron-control`, `centaur-iron-proxy`, and `centaur-perms`: credential
   control-plane integration and authorization resources.
 - `centaur-telemetry`: shared tracing and metrics support.
-
-Read the relevant RFC under `rfcs/` before changing a core protocol.
 
 ## Invariants
 
@@ -56,13 +55,21 @@ backend directory; add a no-op migration where a backend has nothing to change.
 `.github/scripts/check-migration-order.sh` enforces the numbering, and
 `tests/migrations.rs` covers fresh installs and legacy BM25 databases.
 
+The Console database has its own migrations in
+`crates/centaur-console-db/migrations`, applied by `centaur_console_db::migrate`
+on every start, independent of `RUN_MIGRATIONS`. The first
+is a baseline of the schema the retired Rails Console last produced; `migrate`
+adopts it on a database the retired Rails Console migrated and refuses one it
+left behind. Add Console changes as the next numbered file there, and prepare a
+test database with `cargo run -p centaur-console-db --example migrate -- <url>`.
+
 Database-backed tests skip when their URL is absent. Point these variables at a
 disposable Postgres as required by the packages you run:
 
 - `SESSION_RUNTIME_TEST_DATABASE_URL`: session SQLx, runtime, and warm-pool
   tests; the SQLx RLS integration tests also accept it as a fallback.
 - `SESSION_SQLX_TEST_DATABASE_URL`: SQLx RLS integration tests specifically.
-- `ABSURD_TEST_DATABASE_URL`: top-level `crates/absurd-sdk` database tests;
+- `ABSURD_TEST_DATABASE_URL`: `absurd-sdk` database tests;
   initialize the database with the Absurd schema before running them.
 
 Tests that share `SESSION_RUNTIME_TEST_DATABASE_URL` migrate it with the
@@ -77,7 +84,7 @@ relevant variables were set and the database-backed tests actually ran.
 
 ## Validation
 
-From `services/api-rs`:
+From the repository root:
 
 ```bash
 cargo fmt --all --check
@@ -91,12 +98,7 @@ During iteration, prefer a focused package/test first, for example:
 cargo test -p centaur-session-runtime
 cargo test -p centaur-session-sqlx
 cargo test -p centaur-workflows
-```
-
-The shared Absurd SDK is validated separately from the API workspace:
-
-```bash
-cargo test --manifest-path ../../crates/absurd-sdk/Cargo.toml
+cargo test -p absurd-sdk
 ```
 
 Sandbox lifecycle, session handoff, and harness selection are covered end to

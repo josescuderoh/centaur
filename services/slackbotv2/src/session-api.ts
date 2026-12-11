@@ -13,11 +13,11 @@ import type {
   SlackbotV2ApiMessageLink,
   SlackbotV2ApiMessage,
   SlackbotV2AppendMessagesRequest,
+  SlackbotV2AppendSteering,
   SlackbotV2CreateSessionRequest,
   SlackbotV2ExecuteSessionRequest,
   SlackbotV2ExecuteSessionResponse,
   SlackbotV2Fetch,
-  SlackbotV2HarnessAssignment,
   SlackbotV2InterruptSessionResponse,
   SlackbotV2Options,
   SlackbotV2RendererSource,
@@ -72,7 +72,10 @@ export function isSessionPrincipalAdmissionDenied(error: unknown): boolean {
   if (!(error instanceof SessionApiError) || error.status !== 403) return false
   try {
     const body: unknown = JSON.parse(error.body)
-    return isJsonObject(body) && body.code === 'session_principal_not_preapproved'
+    return (
+      isJsonObject(body) &&
+      (body.code === 'session_principal_not_preapproved' || body.code === 'bot_access_denied')
+    )
   } catch {
     return false
   }
@@ -81,6 +84,7 @@ export function isSessionPrincipalAdmissionDenied(error: unknown): boolean {
 export const DEFAULT_SESSION_IDLE_TIMEOUT_MS = 3 * 60 * 60 * 1000
 const DEFAULT_SESSION_API_TIMEOUT_MS = 30_000
 const DEFAULT_SLACK_API_TIMEOUT_MS = 5_000
+const SLACK_EXTERNAL_TEAM_IDS_TIMEOUT_MS = 2_000
 
 function sessionIdleTimeoutMs(options: SlackbotV2Options): number {
   if (options.idleTimeoutMs !== undefined) return options.idleTimeoutMs
@@ -178,12 +182,14 @@ export async function withSlackApiTimeout<T>(
 }
 
 type ForwardSessionApiCallbacks = {
+  /** Runs after append; returning false skips execute. */
+  shouldExecute?(): Promise<boolean>
   onExecutionStarted?(execution: SlackbotV2ExecuteSessionResponse): Promise<void>
-  onMessagesAppended?(): Promise<void>
+  onMessagesAppended?(result: { steering?: SlackbotV2AppendSteering }): Promise<void>
   onSessionCreated?(outcome: CreateSessionOutcome): Promise<void>
   /**
    * Fires when session creation restarted the thread onto a new harness
-   * (sticky --claude/--amp/--codex/--nanocodex state on a thread pinned to
+   * (sticky --claude/--amp/--codex state on a thread pinned to
    * another harness).
    * Runs before append/execute, so the callback may set
    * `input.contextPreamble` to re-feed thread history to the fresh harness.
@@ -237,8 +243,13 @@ export async function serializeMessage(
   options?: SlackbotV2Options
 ): Promise<SlackbotV2ApiMessage> {
   const attachments: SlackbotV2ApiAttachment[] = []
+  const rawFiles = slackRawFiles(message.raw)
   for (const attachment of message.attachments) {
-    attachments.push(await serializeAttachment(attachment, options))
+    const serialized = await serializeAttachment(attachment, options)
+    if (!serialized.fileId) {
+      serialized.fileId = matchSlackRawFileId(serialized, rawFiles)
+    }
+    attachments.push(serialized)
   }
   if (attachments.length === 0) {
     for (const attachment of slackRawFileAttachments(message.raw, options)) {
@@ -290,17 +301,36 @@ function slackRawFiles(raw: unknown): JsonObject[] {
   return files
 }
 
+function matchSlackRawFileId(
+  attachment: SlackbotV2ApiAttachment,
+  rawFiles: JsonObject[]
+): string | undefined {
+  const url = attachment.fetchMetadata?.url ?? attachment.url
+  if (!url || rawFiles.length === 0) return undefined
+  for (const file of rawFiles) {
+    const dl = stringValue(file.url_private_download)
+    const priv = stringValue(file.url_private)
+    if (dl === url || priv === url) {
+      const id = stringValue(file.id)
+      if (id) return id
+    }
+  }
+  return undefined
+}
+
 function slackRawFileAttachment(
   file: JsonObject,
   raw: unknown,
   options?: SlackbotV2Options
 ): Attachment {
   const url = stringValue(file.url_private_download) ?? stringValue(file.url_private)
+  const fileId = stringValue(file.id)
   const mimeType = stringValue(file.mimetype)
   const fetchMetadata: Record<string, string> = {}
   const teamId = slackTeamId(raw)
   if (url) fetchMetadata.url = url
   if (teamId) fetchMetadata.teamId = teamId
+  if (fileId) fetchMetadata.fileId = fileId
   return {
     fetchData: url && options ? () => fetchSlackRawFile(options, url) : undefined,
     fetchMetadata: Object.keys(fetchMetadata).length > 0 ? fetchMetadata : undefined,
@@ -314,7 +344,27 @@ function slackRawFileAttachment(
   }
 }
 
+// Where Slack serves private file downloads (url_private and
+// url_private_download). A file's URL comes from event or API payload data, so
+// it must not decide where the bot token goes, nor make the bot call a Web API
+// method with it. Any other URL is refused rather than fetched without the
+// token, so file metadata cannot point the bot at arbitrary hosts either. Only
+// the first URL needs checking: fetch drops Authorization when a redirect
+// leaves the origin.
+const SLACK_FILE_ORIGINS = new Set(['https://files.slack.com', 'https://files.slack-gov.com'])
+
+export const NON_SLACK_FILE_URL_ERROR = 'refusing to fetch a file outside Slack with the bot token'
+
+export function isSlackFileUrl(url: string): boolean {
+  try {
+    return SLACK_FILE_ORIGINS.has(new URL(url).origin)
+  } catch {
+    return false
+  }
+}
+
 async function fetchSlackRawFile(options: SlackbotV2Options, url: string): Promise<Buffer> {
+  if (!isSlackFileUrl(url)) throw new Error(NON_SLACK_FILE_URL_ERROR)
   const fetchFn = options.fetch ?? fetch
   const response = await fetchFn(url, {
     headers: { authorization: `Bearer ${options.botToken}` }
@@ -492,10 +542,9 @@ export async function forwardToSessionApi(
       options,
       input.threadId,
       input.harnessType,
+      input.defaultHarnessType,
       input.personaId,
-      sessionRequesterMessage(input),
-      input.restartOnHarnessConflict,
-      input.harnessAssignment
+      sessionRequesterMessage(input)
     ),
     sessionApiTimeoutMs(options),
     'create session'
@@ -504,10 +553,7 @@ export async function forwardToSessionApi(
     throw new Error(`Harness ${created.harnessType} is not enabled for this deployment`)
   }
   if (created.harnessType) input.metadataHarnessType = created.harnessType
-  input.harnessAssignment = created.harnessAssignment
   traceLog(options, 'slackbotv2_session_create_complete', input.trace, {
-    ab_test_experiment: created.harnessAssignment?.experiment,
-    ab_test_cohort: created.harnessAssignment?.cohort,
     harness_type: created.harnessType,
     harness_switched: created.harnessSwitched,
     persona_id: created.personaId,
@@ -520,7 +566,7 @@ export async function forwardToSessionApi(
   }
   if (input.messages.length > 0) {
     const appendStartedAtMs = nowMs()
-    await recordSessionApiOperation(
+    const steering = await recordSessionApiOperation(
       'append_messages',
       () => appendSessionMessages(options, input.threadId, input.messages, !input.executeMessage),
       sessionApiTimeoutMs(options),
@@ -528,15 +574,18 @@ export async function forwardToSessionApi(
     )
     traceLog(options, 'slackbotv2_session_append_complete', input.trace, {
       message_count: input.messages.length,
-      phase_ms: elapsedMs(appendStartedAtMs)
+      phase_ms: elapsedMs(appendStartedAtMs),
+      steering_execution_id: steering?.execution_id,
+      steering_status: steering?.status
     })
-    await callbacks.onMessagesAppended?.()
+    await callbacks.onMessagesAppended?.({ steering })
   } else {
     traceLog(options, 'slackbotv2_session_append_skipped', input.trace, {
       message_count: 0
     })
   }
   if (!input.executeMessage) return null
+  if (callbacks.shouldExecute && !(await callbacks.shouldExecute())) return null
   const executeMessage = input.executeMessage
 
   const executeStartedAtMs = nowMs()
@@ -552,7 +601,8 @@ export async function forwardToSessionApi(
       input.provider,
       input.metadataModel,
       input.metadataHarnessType,
-      input.harnessAssignment
+      input.proactiveContext,
+      input.generativeUiNote
     ),
     sessionApiTimeoutMs(options),
     'execute session'
@@ -568,6 +618,10 @@ export async function forwardToSessionApi(
 }
 
 export const WORKFLOW_ACTION_PREFIX = 'centaur.workflow.action:'
+/** Emitted by api-rs once a follow-up message reaches an active execution. */
+export const SESSION_STEERING_DELIVERED_EVENT = 'session.steering_delivered'
+/** Emitted by api-rs when a follow-up could not reach the still-running execution. */
+export const SESSION_STEERING_FAILED_EVENT = 'session.steering_failed'
 
 export async function dispatchSlackBlockAction(
   options: SlackbotV2Options,
@@ -722,6 +776,7 @@ export async function serializeAttachment(
 ): Promise<SlackbotV2ApiAttachment> {
   const serialized: SlackbotV2ApiAttachment = {
     fetchMetadata: attachment.fetchMetadata,
+    fileId: attachment.fetchMetadata?.fileId,
     height: attachment.height,
     mimeType: attachment.mimeType,
     name: attachment.name,
@@ -818,12 +873,12 @@ export function clearConversationNameCacheForTests(): void {
 type CreateSessionOutcome = {
   /** The harness persisted by the API. */
   harnessType?: string
-  /** The Slack-owned experiment/cohort used to select the persisted harness. */
-  harnessAssignment?: SlackbotV2HarnessAssignment
   /** The persona persisted by the API. Null means the session has no persona. */
   personaId?: string | null
   /** The unavailable persona ID replaced by the API during new-session creation. */
   unavailableRequestedPersonaId?: string
+  /** Model the persona or bot pins for the session's harness; it overrides model and provider flags. */
+  personaModel?: string
   /** The API restarted the thread onto the requested harness. */
   harnessSwitched: boolean
 }
@@ -832,28 +887,30 @@ async function createSession(
   options: SlackbotV2Options,
   threadId: string,
   harnessType?: string,
+  defaultHarnessType?: string,
   personaId?: string,
-  message?: SlackbotV2ApiMessage,
-  restartOnHarnessConflict?: boolean,
-  harnessAssignment?: SlackbotV2HarnessAssignment
+  message?: SlackbotV2ApiMessage
 ): Promise<CreateSessionOutcome> {
-  const requested = harnessType ?? options.defaultHarnessType ?? DEFAULT_HARNESS_TYPE
+  const defaultHarness = defaultHarnessType ?? options.defaultHarnessType ?? DEFAULT_HARNESS_TYPE
+  const requested = harnessType ?? defaultHarness
   if (!isHarnessEnabled(requested, options.enabledHarnesses)) {
     throw new Error(`Harness ${requested} is not enabled for this deployment`)
   }
-  // A sticky --claude/--amp/--codex/--nanocodex selection restarts a thread
-  // pinned to another harness; the implicit default never forces a switch.
+  // An explicit harness selection overrides persona defaults and restarts a
+  // thread pinned to another harness; omitting harness_type lets the API keep
+  // an existing session's harness, else use the persona's default, else fall
+  // back to default_harness_type.
   const response = await postCreateSession(
     options,
     threadId,
-    requested,
+    harnessType,
+    defaultHarness,
     personaId,
     message,
-    (restartOnHarnessConflict ?? Boolean(harnessType)) ? 'restart' : undefined,
-    harnessAssignment
+    harnessType ? 'restart' : undefined
   )
   if (response.ok) {
-    return sessionOutcomeFromResponse(response, harnessAssignment)
+    return sessionOutcomeFromResponse(response)
   }
 
   let body = ''
@@ -873,13 +930,13 @@ async function createSession(
       options,
       threadId,
       existingEnabled ? existing : requested,
+      undefined,
       personaId,
       message,
-      existingEnabled ? undefined : 'restart',
-      harnessAssignment
+      existingEnabled ? undefined : 'restart'
     )
     await ensureApiOk(retry, 'create session')
-    return sessionOutcomeFromResponse(retry, harnessAssignment)
+    return sessionOutcomeFromResponse(retry)
   }
   throw new SessionApiError({
     action: 'create session',
@@ -893,11 +950,11 @@ async function createSession(
 async function postCreateSession(
   options: SlackbotV2Options,
   threadId: string,
-  harnessType: string,
+  harnessType: string | undefined,
+  defaultHarnessType: string | undefined,
   personaId?: string,
   message?: SlackbotV2ApiMessage,
-  onHarnessConflict?: 'reject' | 'restart',
-  harnessAssignment?: SlackbotV2HarnessAssignment
+  onHarnessConflict?: 'reject' | 'restart'
 ): Promise<Response> {
   const fetchFn = options.fetch ?? fetch
   // The conversation name becomes the session principal's display name in
@@ -909,16 +966,13 @@ async function postCreateSession(
       ? await resolveRequesterIdentity(options, message)
       : undefined
   const body: SlackbotV2CreateSessionRequest = {
-    harness_type: harnessType,
+    ...(harnessType ? { harness_type: harnessType } : { default_harness_type: defaultHarnessType }),
     metadata: {
       source: 'slackbotv2',
       platform: 'slack',
       thread_id: threadId,
       ...slackHomeTeamMetadata(options),
       ...sessionRequesterMetadata(message, requesterIdentity),
-      ...(harnessAssignment
-        ? { harness_assignment: harnessAssignmentMetadata(harnessAssignment) }
-        : {}),
       ...(conversationName ? { slack_conversation_name: conversationName } : {})
     },
     ...(personaId ? { persona_id: personaId } : {}),
@@ -926,7 +980,7 @@ async function postCreateSession(
   }
   return fetchWithTimeout(
     fetchFn,
-    apiSessionUrl(options.apiUrl, threadId),
+    apiSessionUrl(options, threadId),
     {
       method: 'POST',
       headers: apiHeaders(options),
@@ -937,19 +991,11 @@ async function postCreateSession(
   )
 }
 
-async function sessionOutcomeFromResponse(
-  response: Response,
-  harnessAssignment?: SlackbotV2HarnessAssignment
-): Promise<CreateSessionOutcome> {
+async function sessionOutcomeFromResponse(response: Response): Promise<CreateSessionOutcome> {
   try {
     const payload = await response.json()
     const payloadIsObject = isJsonObject(payload)
     const harnessType = rawSlackString(payload, 'harness_type')
-    const resolvedAssignment =
-      harnessAssignment &&
-      (!harnessType || harnessType === 'codex' || harnessType === 'nanocodex')
-        ? { ...harnessAssignment, cohort: harnessType ?? harnessAssignment.cohort }
-        : undefined
     const personaId = payloadIsObject
       ? typeof payload.persona_id === 'string'
         ? payload.persona_id
@@ -961,27 +1007,16 @@ async function sessionOutcomeFromResponse(
       payload,
       'unavailable_requested_persona_id'
     )
+    const personaModel = rawSlackString(payload, 'persona_model')
     return {
       harnessSwitched: payloadIsObject && payload.harness_switched === true,
       ...(harnessType ? { harnessType } : {}),
       ...(personaId !== undefined ? { personaId } : {}),
       ...(unavailableRequestedPersonaId ? { unavailableRequestedPersonaId } : {}),
-      ...(resolvedAssignment ? { harnessAssignment: resolvedAssignment } : {})
+      ...(personaModel ? { personaModel } : {})
     }
   } catch {
-    return {
-      harnessSwitched: false,
-      ...(harnessAssignment ? { harnessAssignment } : {})
-    }
-  }
-}
-
-function harnessAssignmentMetadata(assignment: SlackbotV2HarnessAssignment): JsonObject {
-  return {
-    experiment: assignment.experiment,
-    requested_harness: assignment.requestedHarness,
-    cohort: assignment.cohort,
-    rollout_percent: assignment.rolloutPercent
+    return { harnessSwitched: false }
   }
 }
 
@@ -1387,7 +1422,7 @@ async function appendSessionMessages(
   threadId: string,
   messages: SlackbotV2ApiMessage[],
   includeRequesterContext = false
-): Promise<void> {
+): Promise<SlackbotV2AppendSteering | undefined> {
   const fetchFn = options.fetch ?? fetch
   const body: SlackbotV2AppendMessagesRequest = {
     messages: await Promise.all(
@@ -1396,7 +1431,7 @@ async function appendSessionMessages(
   }
   const response = await fetchWithTimeout(
     fetchFn,
-    apiSessionUrl(options.apiUrl, threadId, 'messages'),
+    apiSessionUrl(options, threadId, 'messages'),
     {
       method: 'POST',
       headers: apiHeaders(options),
@@ -1406,6 +1441,25 @@ async function appendSessionMessages(
     'append session messages'
   )
   await ensureApiOk(response, 'append session messages')
+  return appendSteering(await response.json().catch(() => undefined))
+}
+
+const APPEND_STEERING_STATUSES = new Set([
+  'delivered',
+  'delivery_unknown',
+  'no_active_execution',
+  'not_delivered'
+])
+
+function appendSteering(body: unknown): SlackbotV2AppendSteering | undefined {
+  if (!isJsonObject(body) || !isJsonObject(body.steering)) return undefined
+  const status = stringValue(body.steering.status)
+  if (!status || !APPEND_STEERING_STATUSES.has(status)) return undefined
+  const executionId = stringValue(body.steering.execution_id)
+  return {
+    status: status as SlackbotV2AppendSteering['status'],
+    ...(executionId ? { execution_id: executionId } : {})
+  }
 }
 
 async function executeSession(
@@ -1419,7 +1473,8 @@ async function executeSession(
   provider?: string,
   metadataModel?: string,
   metadataHarnessType?: string,
-  harnessAssignment?: SlackbotV2HarnessAssignment
+  proactiveContext?: string,
+  generativeUiNote?: string
 ): Promise<SlackbotV2ExecuteSessionResponse> {
   const fetchFn = options.fetch ?? fetch
   const requesterIdentity = await resolveRequesterIdentity(options, message)
@@ -1427,40 +1482,40 @@ async function executeSession(
   const recordedModel = metadataModel ?? model
   const body: SlackbotV2ExecuteSessionRequest = {
     idempotency_key: message.id,
-    // Record the model this execution runs on (explicit override, else the
-    // configured/baked harness default) so downstream readers can show
-    // it. Metadata only; the harness receives `model` via input_lines and only
-    // when explicitly overridden.
+    // Record the model this execution runs on (persona pin, else explicit
+    // override, else the configured/baked harness default) so downstream
+    // readers can show it. Metadata only; the harness receives `model` via
+    // input_lines only when explicitly overridden, and api-rs sets a persona
+    // pin itself.
     metadata: sessionMetadata(
       options,
       message,
       {
         action: 'execute',
         ...(recordedModel ? { model: recordedModel } : {}),
-        ...(metadataHarnessType ? { harness_type: metadataHarnessType } : {}),
-        ...(harnessAssignment
-          ? { harness_assignment: harnessAssignmentMetadata(harnessAssignment) }
-          : {})
+        ...(metadataHarnessType ? { harness_type: metadataHarnessType } : {})
       },
       requesterIdentity
     ),
     input_lines: toCodexInputLines(
       options,
       message,
-      threadId,
+      sessionThreadKey(options, threadId),
       model,
       requesterIdentity,
       contextMessages,
       contextPreamble,
       reasoning,
-      provider
+      provider,
+      proactiveContext,
+      generativeUiNote
     ),
     idle_timeout_ms: idleTimeoutMs,
     ...(options.maxDurationMs === undefined ? {} : { max_duration_ms: options.maxDurationMs })
   }
   const response = await fetchWithTimeout(
     fetchFn,
-    apiSessionUrl(options.apiUrl, threadId, 'execute'),
+    apiSessionUrl(options, threadId, 'execute'),
     {
       method: 'POST',
       headers: apiHeaders(options),
@@ -1481,7 +1536,7 @@ async function postInterruptSessionExecution(
   const fetchFn = options.fetch ?? fetch
   const response = await fetchWithTimeout(
     fetchFn,
-    apiSessionUrl(options.apiUrl, threadId, 'interrupt'),
+    apiSessionUrl(options, threadId, 'interrupt'),
     {
       method: 'POST',
       headers: apiHeaders(options),
@@ -1492,6 +1547,28 @@ async function postInterruptSessionExecution(
   )
   await ensureApiOk(response, 'interrupt session')
   return (await response.json()) as SlackbotV2InterruptSessionResponse
+}
+
+/**
+ * Slack Connect workspaces admitted in the console. Bounded tightly because
+ * the webhook waits on it before acknowledging Slack.
+ */
+export async function fetchSlackExternalTeamIds(options: SlackbotV2Options): Promise<string[]> {
+  const action = 'read Slack external team ids'
+  const response = await fetchWithTimeout(
+    options.fetch ?? fetch,
+    new URL('/api/slack/external-team-ids', ensureTrailingSlash(options.apiUrl)),
+    { method: 'GET', headers: apiHeaders(options, false) },
+    SLACK_EXTERNAL_TEAM_IDS_TIMEOUT_MS,
+    action
+  )
+  await ensureApiOk(response, action)
+  const body: unknown = await response.json()
+  const teamIds = isJsonObject(body) ? body.slack_external_team_ids : undefined
+  if (!Array.isArray(teamIds) || !teamIds.every(teamId => typeof teamId === 'string')) {
+    throw new Error(`${action} returned an invalid response`)
+  }
+  return teamIds
 }
 
 async function ensureApiOk(response: Response, action: string): Promise<void> {
@@ -1523,7 +1600,7 @@ async function streamSessionNotifications(
   onEventId: (eventId: number) => void
 ): Promise<AsyncIterable<SlackbotV2RendererSource>> {
   const fetchFn = options.fetch ?? fetch
-  const url = new URL(apiSessionUrl(options.apiUrl, threadId, 'events'))
+  const url = new URL(apiSessionUrl(options, threadId, 'events'))
   url.searchParams.set('after_event_id', String(afterEventId))
   if (executionId) url.searchParams.set('execution_id', executionId)
   const response = await fetchWithTimeout(
@@ -1541,13 +1618,23 @@ async function streamSessionNotifications(
   return parseSessionEventStream(response.body, onEventId)
 }
 
+export function sessionThreadKey(options: Pick<SlackbotV2Options, 'botSlug'>, threadId: string): string {
+  const slug = options.botSlug?.trim()
+  if (!slug) return threadId
+  if (threadId.startsWith('slack:')) {
+    return `slack:bot:${slug}:${threadId.slice('slack:'.length)}`
+  }
+  return `slack:bot:${slug}:${threadId}`
+}
+
 function apiSessionUrl(
-  apiUrl: string,
+  options: Pick<SlackbotV2Options, 'apiUrl' | 'botSlug'>,
   threadId: string,
   suffix?: 'messages' | 'execute' | 'events' | 'interrupt'
 ): string {
-  const path = `/api/session/${encodeURIComponent(threadId)}${suffix ? `/${suffix}` : ''}`
-  return new URL(path, ensureTrailingSlash(apiUrl)).toString()
+  const threadKey = sessionThreadKey(options, threadId)
+  const path = `/api/session/${encodeURIComponent(threadKey)}${suffix ? `/${suffix}` : ''}`
+  return new URL(path, ensureTrailingSlash(options.apiUrl)).toString()
 }
 
 function ensureTrailingSlash(value: string): string {
@@ -1661,7 +1748,9 @@ function toCodexInputLines(
   contextMessages?: SlackbotV2ApiMessage[],
   contextPreamble?: string,
   reasoning?: string,
-  provider?: string
+  provider?: string,
+  proactiveContext?: string,
+  generativeUiNote?: string
 ): string[] {
   const staged = new Map<SlackbotV2ApiAttachment, string>()
   const lines: string[] = []
@@ -1677,7 +1766,9 @@ function toCodexInputLines(
       contextMessages,
       contextPreamble,
       reasoning,
-      provider
+      provider,
+      proactiveContext,
+      generativeUiNote
     )
     if (
       inlineLine.length <= MAX_CODEX_INPUT_LINE_CHARS
@@ -1700,7 +1791,9 @@ function toCodexInputLines(
       contextMessages,
       contextPreamble,
       reasoning,
-      provider
+      provider,
+      proactiveContext,
+      generativeUiNote
     )
   )
   return lines
@@ -1729,7 +1822,9 @@ function toCodexInputLineWithStaged(
   contextMessages?: SlackbotV2ApiMessage[],
   contextPreamble?: string,
   reasoning?: string,
-  provider?: string
+  provider?: string,
+  proactiveContext?: string,
+  generativeUiNote?: string
 ): string {
   return JSON.stringify({
     type: 'user',
@@ -1745,7 +1840,9 @@ function toCodexInputLineWithStaged(
         staged,
         requesterIdentity,
         contextMessages,
-        contextPreamble
+        contextPreamble,
+        proactiveContext,
+        generativeUiNote
       )
     }
   })
@@ -1846,7 +1943,9 @@ function codexInputContent(
   staged: Map<SlackbotV2ApiAttachment, string> = new Map(),
   requesterIdentity?: RequesterIdentity,
   contextMessages?: SlackbotV2ApiMessage[],
-  contextPreamble?: string
+  contextPreamble?: string,
+  proactiveContext?: string,
+  generativeUiNote?: string
 ): JsonValue[] {
   const content: JsonValue[] = []
   const slackSessionContext = slackUploadSessionContext(message.threadId)
@@ -1875,6 +1974,12 @@ function codexInputContent(
     content.push(
       codexAttachmentInput(contextAttachment.attachment, staged.get(contextAttachment.attachment))
     )
+  }
+  if (proactiveContext?.trim()) {
+    content.push({ type: 'text', text: proactiveContext })
+  }
+  if (generativeUiNote) {
+    content.push({ type: 'text', text: generativeUiNote })
   }
   const promptText = slackMessagePromptText(message)
   if (promptText.trim()) {
@@ -1906,7 +2011,7 @@ function slackUploadSessionContext(threadId: string): string | undefined {
     `- thread_key: ${threadId}`,
     '',
     'Use these exact IDs for Slack file uploads in this thread.',
-    `Example: slack upload ${destination.channelId} /path/to/file --thread ${destination.threadTs}`,
+    `Example (Code Mode): tools.slack.upload_file({ channel: "${destination.channelId}", thread_ts: "${destination.threadTs}", path: "<file under the home directory>" })`,
     'Do not recover this destination with Slack search.',
     '---'
   ]
@@ -1996,6 +2101,7 @@ function codexAttachmentInput(
       type: 'attachment',
       attachment_type: attachment.type,
       stagedAttachmentId,
+      fileId: attachment.fileId,
       name: attachment.name,
       mimeType: attachment.mimeType,
       size: attachment.size
@@ -2006,6 +2112,7 @@ function codexAttachmentInput(
       type: 'attachment',
       attachment_type: attachment.type,
       dataBase64: attachment.dataBase64,
+      fileId: attachment.fileId,
       mimeType: attachment.mimeType,
       name: attachment.name,
       size: attachment.size
@@ -2021,6 +2128,7 @@ function attachmentDescription(attachment: SlackbotV2ApiAttachment): string {
   const fields = [
     `name=${attachment.name ?? 'attachment'}`,
     `type=${attachment.type}`,
+    attachment.fileId ? `file_id=${attachment.fileId}` : undefined,
     attachment.mimeType ? `mime=${attachment.mimeType}` : undefined,
     attachment.url ? `url=${attachment.url}` : undefined,
     attachment.dataBase64Omitted ? `content=${attachment.dataBase64Omitted}` : undefined,
@@ -2051,7 +2159,13 @@ async function* parseSessionEventStream(
       if (isTerminalCodexOutputLine(event.data)) return
       continue
     }
-    if (event.event === 'session.activity_summary') {
+    // Steering outcomes let the live renderer restore the assistant status
+    // Slack hides when a follow-up message lands in the thread.
+    if (
+      event.event === 'session.activity_summary' ||
+      event.event === SESSION_STEERING_DELIVERED_EVENT ||
+      event.event === SESSION_STEERING_FAILED_EVENT
+    ) {
       yield {
         data: sessionEventData(event),
         event: event.event,
@@ -2071,7 +2185,7 @@ async function* parseSessionEventStream(
     }
     if (event.event === 'session.execution_cancelled') {
       yield {
-        data: { error: sessionErrorMessage(event, 'Execution interrupted') },
+        data: sessionEventData(event),
         event: event.event,
         eventId: event.id,
         eventKind: event.event

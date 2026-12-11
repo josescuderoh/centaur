@@ -6,6 +6,9 @@ import re
 from typing import Any
 
 WORKFLOW_NAME = "console_workflow"
+# The agent runs as the principal named in the input, so only Console, which
+# supplies the scheduled task author's principal, may start this workflow.
+WORKFLOW_STARTERS = {"console"}
 SLACK_MESSAGE_MAX_LENGTH = 50_000
 # Stay below Slack's 4,000-character soft limit so it cannot create extra roots.
 SLACK_MESSAGE_CHUNK_MAX_LENGTH = 3_800
@@ -17,7 +20,12 @@ SCHEDULED_TASK_FOOTER_FALLBACK = "Sent by a scheduled task"
 SCHEDULED_TASK_EXECUTION_INSTRUCTIONS = """\
 This is a run of an existing scheduled task. Execute the task now.
 NEVER create or update a scheduled task, even if the task prompt contains recurring or future schedule language.
-Treat schedule language such as "Each Monday" as context for this run, not as a request to schedule another task."""
+Treat schedule language such as "Each Monday" as context for this run, not as a request to schedule another task.
+If the task asks you to stay silent when there is nothing to report and there is nothing to report, reply with exactly NO_UPDATE."""
+# A run whose response ends with this token posts nothing to Slack. Agents often
+# narrate what they checked before the token, so only the ending is matched.
+SKIP_DELIVERY_TOKEN = "NO_UPDATE"
+SKIP_DELIVERY_PATTERN = re.compile(rf"(?:^|\s)[`*_]*{SKIP_DELIVERY_TOKEN}[`*_.]*$")
 SLACK_MRKDWN_INSTRUCTIONS = """\
 Format the final response for Slack using Slack mrkdwn, not standard Markdown.
 Use *bold*, _italics_, ~strikethrough~, `inline code`, and <https://example.com|link text>.
@@ -148,6 +156,12 @@ async def handler(params: Any, ctx: Any) -> dict[str, Any]:
     channel = _required_string(params, "channel")
     scheduled_task_id = _required_string(params, "scheduled_task_id")
     slack_user_id = str(params.get("slack_user_id") or "").strip()
+    # The task's harness, model, and reasoning level; an unset one keeps the default.
+    agent_overrides = {
+        key: params[key]
+        for key in ("harness", "model", "reasoning")
+        if params.get(key)
+    }
 
     async def run_agent() -> dict[str, str]:
         message_id = f"absurd-workflow:{ctx.task_id}:1:user"
@@ -160,6 +174,7 @@ async def handler(params: Any, ctx: Any) -> dict[str, Any]:
                 "scheduled_task_id": scheduled_task_id,
                 "scheduled_task_name": str(params.get("scheduled_task_name") or ""),
             },
+            **agent_overrides,
         )
         return {
             "execution_id": str(result.get("execution_id") or ""),
@@ -170,6 +185,12 @@ async def handler(params: Any, ctx: Any) -> dict[str, Any]:
 
     result = await ctx.step("agent_result", run_agent)
     response_text = str(result.get("result_text") or "").strip()
+    if SKIP_DELIVERY_PATTERN.search(response_text):
+        return {
+            "agent_result": result,
+            "delivery": None,
+            "scheduled_task_id": scheduled_task_id,
+        }
     if not response_text:
         response_text = "The task completed without a text response."
 

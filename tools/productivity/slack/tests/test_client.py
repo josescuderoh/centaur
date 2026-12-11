@@ -1,11 +1,12 @@
 import base64
-import datetime as dt
 import email.message
+import io
 import json
+import urllib.error
+from pathlib import Path
 
 import pytest
 import slack.client as slack_client
-from centaur_sdk import company_context_database_url
 from slack.client import IndexedSlackClient, SlackAuthError, SlackClient, SlackRateLimitError
 from slack_sdk.errors import SlackApiError
 
@@ -146,7 +147,6 @@ def _make_client() -> tuple[SlackClient, _FakeWebClient]:
     client = SlackClient.__new__(SlackClient)
     fake_web_client = _FakeWebClient()
     client._client = fake_web_client
-    client._search_client = fake_web_client
     client._user_cache = {}
     client._ratelimit_deadlines = {}
     client._resolve_channel = lambda channel: "C123"  # type: ignore[method-assign]
@@ -501,10 +501,8 @@ def test_get_channel_history_page_surfaces_structured_auth_failure() -> None:
     }
 
 
-def test_get_user_profile_reads_labeled_custom_fields_with_direct_client() -> None:
-    client, fake_bot_client = _make_client()
-    fake_web_client = _FakeWebClient()
-    client._search_client = fake_web_client
+def test_get_user_profile_reads_labeled_custom_fields() -> None:
+    client, fake_web_client = _make_client()
     fake_web_client.user_info_response = {
         "user": {
             "id": "U123",
@@ -534,8 +532,6 @@ def test_get_user_profile_reads_labeled_custom_fields_with_direct_client() -> No
 
     assert fake_web_client.users_calls == [{"user": "U123"}]
     assert fake_web_client.user_profile_calls == [{"user": "U123", "include_labels": True}]
-    assert fake_bot_client.users_calls == []
-    assert fake_bot_client.user_profile_calls == []
     assert profile["custom_fields"] == {"Affiliations": "GitHub: test-user"}
     assert profile["raw_custom_fields"] == {
         "Xf123": {"label": "Affiliations", "value": "GitHub: test-user", "alt": ""}
@@ -896,38 +892,42 @@ def test_upload_file_proxy_posts_file_bytes_to_centaur_api(
     }
 
 
-def test_download_file_proxy_returns_base64_file(
-    monkeypatch: pytest.MonkeyPatch,
+def test_download_file_proxy_streams_file_to_disk(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     import urllib.parse
     import urllib.request
 
     client, _ = _make_client()
     request_info: dict[str, str | None] = {}
+    body = b"%PDF" + b"x" * (3 * 64 * 1024)
 
     def fake_urlopen(req, *args, **kwargs):
         request_info["url"] = req.full_url
         request_info["authorization"] = req.get_header("Authorization")
         return _FakeHTTPResponse(
-            b"%PDF",
+            body,
             "application/pdf",
-            {"Content-Disposition": 'attachment; filename="report.pdf"'},
+            {"Content-Disposition": 'attachment; filename="../report.pdf"'},
         )
 
     monkeypatch.setenv("CENTAUR_API_URL", "http://api.internal:8080")
     monkeypatch.setenv("CENTAUR_API_BEARER_TOKEN", "test-jwt")
     monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
 
-    result = client.download_file_proxy(file_id="F123456789", channel_id="C123456789")
+    result = client.download_file_proxy(
+        file_id="F123456789", channel_id="C123456789", output_dir=tmp_path
+    )
 
     assert result == {
         "file_id": "F123456789",
         "channel_id": "C123456789",
         "filename": "report.pdf",
         "content_type": "application/pdf",
-        "size_bytes": 4,
-        "content_base64": base64.b64encode(b"%PDF").decode(),
+        "size_bytes": len(body),
+        "output_path": str((tmp_path / "report.pdf").absolute()),
     }
+    assert (tmp_path / "report.pdf").read_bytes() == body
     assert request_info["authorization"] == "Bearer test-jwt"
     parsed = urllib.parse.urlparse(request_info["url"])
     assert parsed.path == "/api/slack/files/F123456789/download"
@@ -967,6 +967,22 @@ def test_file_info_proxy_calls_centaur_api(
     parsed = urllib.parse.urlparse(request_info["url"])
     assert parsed.path == "/api/slack/files/F123456789/info"
     assert urllib.parse.parse_qs(parsed.query) == {"channel_id": ["C123456789"]}
+
+
+def test_get_user_email_proxy_calls_centaur_api() -> None:
+    client, _ = _make_client()
+    calls: list[tuple[str, dict]] = []
+
+    def fake_get_json(path, params):
+        calls.append((path, params))
+        return {"ok": True, "user_id": "U123456789", "email": "person@example.com"}
+
+    client._centaur_api_get_json = fake_get_json  # type: ignore[method-assign]
+
+    assert client.get_user_email_proxy(" u123456789 ") == "person@example.com"
+    assert calls == [("/api/slack/users/U123456789/email", {})]
+    with pytest.raises(ValueError, match="user_id"):
+        client.get_user_email_proxy("C123456789")
 
 
 def test_get_channel_members_proxy_paginates_and_resolves_names() -> None:
@@ -1138,10 +1154,8 @@ def test_search_files_paginates_proxy_until_enough_matches() -> None:
     assert [result["id"] for result in results] == ["F123456789"]
 
 
-def test_search_files_direct_uses_user_token_client() -> None:
-    client, fake_bot_client = _make_client()
-    fake_web_client = _FakeWebClient()
-    client._search_client = fake_web_client
+def test_search_files_direct_lists_files_with_sdk_client() -> None:
+    client, fake_web_client = _make_client()
     client._get_user_cache = lambda **_: {"U123456789": "alice"}  # type: ignore[method-assign]
     client.list_files_proxy = pytest.fail  # type: ignore[method-assign]
     fake_web_client.files_list_pages = [
@@ -1167,100 +1181,162 @@ def test_search_files_direct_uses_user_token_client() -> None:
     results = client.search_files_direct("report", max_results=10)
 
     assert fake_web_client.files_list_calls == [{"count": 200, "page": 1}]
-    assert fake_bot_client.files_list_calls == []
     assert results[0]["user"] == "alice"
 
 
-def test_search_files_direct_reports_user_token_auth_failure() -> None:
-    client, _ = _make_client()
-    fake_search_client = _FakeWebClient()
-    client._search_client = fake_search_client
+def test_search_files_direct_reports_auth_failure() -> None:
+    client, fake_web_client = _make_client()
     client._get_user_cache = lambda **_: {}  # type: ignore[method-assign]
 
     def fail_files_list(**kwargs):
         raise _make_slack_error(error="missing_scope", status_code=200)
 
-    fake_search_client.files_list = fail_files_list  # type: ignore[method-assign]
+    fake_web_client.files_list = fail_files_list  # type: ignore[method-assign]
 
     with pytest.raises(SlackAuthError) as excinfo:
         client.search_files_direct("report")
 
-    assert excinfo.value.payload["access_path"] == "search_token"
+    assert excinfo.value.payload["access_path"] == "bot_token"
     assert excinfo.value.payload["slack_method"] == "files.list"
 
 
-def test_indexed_search_queries_scoped_slack_rows(monkeypatch) -> None:
-    class FakeConnection:
-        def __init__(self) -> None:
-            self.fetch_calls = []
-            self.closed = False
+class _FakeResponse:
+    def __init__(self, payload: dict) -> None:
+        self._body = json.dumps(payload).encode()
 
-        async def fetch(self, query, *args):
-            self.fetch_calls.append((query, args))
-            return [
-                {
-                    "channel_id": "C123",
-                    "channel_name": "eng-infra",
-                    "message_ts": "1780000000.000001",
-                    "occurred_at": dt.datetime(2026, 9, 17, 12, 0, tzinfo=dt.UTC),
-                    "thread_ts": "1780000000.000000",
-                    "user_id": "U123",
-                    "bot_id": "",
-                    "text": "database migration completed",
-                    "permalink": "https://example.slack.com/archives/C123/p1780000000000001",
-                    "reply_count": 0,
-                    "author_name": "Alice",
-                    "score": 0.75,
-                }
-            ]
+    def read(self) -> bytes:
+        return self._body
 
-        async def close(self):
-            self.closed = True
+    def __enter__(self):
+        return self
 
-    fake = FakeConnection()
+    def __exit__(self, *exc) -> None:
+        return None
 
-    async def fake_connect(*args, **kwargs):
-        return fake
 
-    monkeypatch.setattr(slack_client.asyncpg, "connect", fake_connect)
+def test_indexed_search_queries_company_context_v2(monkeypatch) -> None:
+    requests = []
+    document = {
+        "document_id": "slack:C123:2026-09-17:0",
+        "type": "slack_message",
+        "title": "#eng-infra 2026-09-17",
+        "url": "https://example.slack.com/archives/C123/p1780000000000001",
+        "text": "alice: database migration completed",
+        "occurred_at": "2026-09-17T12:00:00Z",
+        "score": 0.75,
+        "metadata": {"conversation_id": "C123", "channel_name": "eng-infra"},
+    }
 
-    result = IndexedSlackClient("postgresql://example/centaur").search_messages(
+    def fake_urlopen(request, timeout):
+        requests.append((request, timeout))
+        return _FakeResponse({"results": [document], "next_cursor": "next"})
+
+    monkeypatch.setattr(slack_client.urllib.request, "urlopen", fake_urlopen)
+    resolved = []
+
+    def resolver(name: str) -> str:
+        resolved.append(name)
+        return "C999"
+
+    result = IndexedSlackClient("http://company-context:8080/", channel_resolver=resolver).search_messages(
         " database migration ",
         limit=500,
-        channels=["#eng-infra", "<#C123|eng-infra>", "ENG-INFRA"],
-        from_user="@Alice",
+        channels=["#Eng-Infra", "<#C123|eng-infra>", "C123", "G456"],
+        after="2026-09-01",
+        before="2026-09-18T00:00:00Z",
+        sort="timestamp",
+        cursor="prev",
     )
 
-    assert result["status"] == "ok"
-    assert result["query"] == "database migration"
-    assert result["results"] == [
-        {
-            "channel": "eng-infra",
-            "channel_id": "C123",
-            "user": "Alice",
-            "user_id": "U123",
-            "bot_id": "",
-            "text": "database migration completed",
-            "timestamp": "1780000000.000001",
-            "occurred_at": "2026-09-17T12:00:00+00:00",
-            "permalink": "https://example.slack.com/archives/C123/p1780000000000001",
-            "thread_ts": "1780000000.000000",
-            "reply_count": 0,
-            "score": 0.75,
-        }
-    ]
-    query, args = fake.fetch_calls[0]
-    assert "FROM company_context_slack_messages messages" in query
-    assert "LEFT JOIN company_context_slack_users users" in query
-    assert "websearch_to_tsquery('english', $1)" in query
-    assert args == ("database migration", ["eng-infra", "c123"], "alice", 50)
-    assert fake.closed is True
+    assert result == {
+        "status": "ok",
+        "query": "database migration",
+        "results": [document],
+        "next_cursor": "next",
+    }
+    assert resolved == ["eng-infra"]
+    request, timeout = requests[0]
+    assert request.full_url == "http://company-context:8080/query"
+    assert request.get_method() == "POST"
+    assert timeout == IndexedSlackClient.TIMEOUT_SECONDS
+    assert json.loads(request.data) == {
+        "query": "database migration",
+        "filters": {
+            "types": ["slack_message"],
+            "channel_ids": ["C999", "C123", "G456"],
+            "occurred_after": "2026-09-01T00:00:00Z",
+            "occurred_before": "2026-09-18T00:00:00Z",
+        },
+        "limit": 50,
+        "mode": "keyword",
+        "cursor": "prev",
+    }
+
+
+def test_indexed_search_reads_api_url_from_env(monkeypatch) -> None:
+    requests = []
+
+    def fake_urlopen(request, timeout):
+        requests.append(request)
+        return _FakeResponse({"results": []})
+
+    monkeypatch.setenv("COMPANY_CONTEXT_API_URL", "company-context:8080")
+    monkeypatch.setattr(slack_client.urllib.request, "urlopen", fake_urlopen)
+
+    result = IndexedSlackClient().search_messages("deploy")
+
+    assert result == {"status": "ok", "query": "deploy", "results": [], "next_cursor": None}
+    assert requests[0].full_url == "http://company-context:8080/query"
+    assert json.loads(requests[0].data) == {
+        "query": "deploy",
+        "filters": {"types": ["slack_message"]},
+        "limit": 20,
+    }
+
+
+def test_indexed_search_reports_missing_api_url(monkeypatch) -> None:
+    monkeypatch.delenv("COMPANY_CONTEXT_API_URL", raising=False)
+
+    result = IndexedSlackClient().search_messages("deploy")
+
+    assert result["status"] == "error"
+    assert "COMPANY_CONTEXT_API_URL is not configured" in result["error"]
+
+
+def test_indexed_search_reports_api_errors(monkeypatch) -> None:
+    def fake_urlopen(request, timeout):
+        raise urllib.error.HTTPError(
+            request.full_url, 403, "Forbidden", {}, io.BytesIO(b'{"error": "no access"}')
+        )
+
+    monkeypatch.setattr(slack_client.urllib.request, "urlopen", fake_urlopen)
+
+    result = IndexedSlackClient("http://company-context").search_messages("deploy")
+
+    assert result == {"status": "error", "error": "HTTP 403: no access"}
+
+
+def test_indexed_search_reports_unresolved_channel() -> None:
+    def resolver(name: str) -> str:
+        raise RuntimeError(f"Channel '{name}' not found")
+
+    result = IndexedSlackClient("http://company-context", channel_resolver=resolver).search_messages(
+        "deploy", channels=["missing"]
+    )
+
+    assert result == {"status": "error", "error": "Channel 'missing' not found"}
 
 
 def test_indexed_search_rejects_empty_query() -> None:
-    result = IndexedSlackClient("postgresql://example/centaur").search_messages("   ")
+    result = IndexedSlackClient("http://company-context").search_messages("   ")
 
     assert result == {"status": "error", "error": "query cannot be empty"}
+
+
+def test_indexed_search_rejects_unknown_sort() -> None:
+    result = IndexedSlackClient("http://company-context").search_messages("deploy", sort="recent")
+
+    assert result == {"status": "error", "error": "sort must be 'score' or 'timestamp'"}
 
 
 def test_search_messages_direct_uses_native_filters_without_scanning_history() -> None:
@@ -1289,24 +1365,22 @@ def test_search_messages_direct_uses_native_filters_without_scanning_history() -
 
 
 def test_unscoped_search_surfaces_missing_user_scope_without_scanning_history() -> None:
-    client, _ = _make_client()
-    search_client = _FakeWebClient()
+    client, search_client = _make_client()
 
     def fail_native_search(method: str, *, params: dict) -> None:
         assert method == "search.messages"
         raise _make_slack_error(error="missing_scope", status_code=200)
 
     search_client.api_call = fail_native_search  # type: ignore[method-assign]
-    client._search_client = search_client
 
     with pytest.raises(SlackAuthError) as exc_info:
         client.search_messages_direct("fire-drill after:2026-08-10")
 
     assert exc_info.value.payload == {
         "error": "slack_auth_failed",
-        "message": "Slack authentication failed for search.messages via search_token",
+        "message": "Slack authentication failed for search.messages via bot_token",
         "slack_method": "search.messages",
-        "access_path": "search_token",
+        "access_path": "bot_token",
         "error_code": "missing_scope",
         "status_code": 200,
         "requested_channel": None,
@@ -1678,7 +1752,7 @@ class _FakeHTTPResponse:
     def __init__(
         self, body: bytes, content_type: str, headers: dict[str, str] | None = None
     ) -> None:
-        self._body = body
+        self._body = io.BytesIO(body)
         self._content_type = content_type
         self._headers = headers or {}
 
@@ -1688,8 +1762,8 @@ class _FakeHTTPResponse:
     def __exit__(self, *exc: object) -> bool:
         return False
 
-    def read(self, _amt: int = -1) -> bytes:
-        return self._body
+    def read(self, amt: int = -1) -> bytes:
+        return self._body.read(amt)
 
     @property
     def headers(self) -> "email.message.Message":
@@ -1700,60 +1774,82 @@ class _FakeHTTPResponse:
         return msg
 
 
-def test_fetch_slack_file_rejects_non_files_host() -> None:
+def test_fetch_slack_file_rejects_non_files_host(tmp_path: Path) -> None:
     client, _ = _make_client()
     client.token = "SLACK_BOT_TOKEN"
 
     with pytest.raises(ValueError, match=r"files\.slack\.com"):
-        client._fetch_slack_file("https://slack.com/api/api.test?x=SLACK_BOT_TOKEN")
+        client._fetch_slack_file("https://slack.com/api/api.test?x=SLACK_BOT_TOKEN", tmp_path)
 
     with pytest.raises(ValueError, match=r"files\.slack\.com"):
-        client._fetch_slack_file("http://files.slack.com/files-pri/T1-F1/report.pdf")
+        client._fetch_slack_file("http://files.slack.com/files-pri/T1-F1/report.pdf", tmp_path)
 
 
-def test_fetch_slack_file_returns_file_metadata_and_bytes(
-    monkeypatch: pytest.MonkeyPatch,
+def test_fetch_slack_file_streams_file_to_disk(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     import urllib.request
 
     client, _ = _make_client()
     client.token = "SLACK_BOT_TOKEN"
-    client.search_token = "SLACK_SEARCH_TOKEN"
 
     def fake_urlopen(req, *args, **kwargs):
         if "files.slack.com" in req.full_url:
-            assert req.get_header("Authorization") == "Bearer SLACK_SEARCH_TOKEN"
+            assert req.get_header("Authorization") == "Bearer SLACK_BOT_TOKEN"
             return _FakeHTTPResponse(b"%PDF-1.4 report", "application/pdf")
         raise AssertionError(f"unexpected url {req.full_url}")
 
     monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
 
-    filename, mime_type, body = client._fetch_slack_file(
-        "https://files.slack.com/files-pri/T1-F1/report.pdf"
+    out_path, size = client._fetch_slack_file(
+        "https://files.slack.com/files-pri/T1-F1/report.pdf", tmp_path
     )
 
-    assert filename == "report.pdf"
-    assert mime_type == "application/pdf"
-    assert body == b"%PDF-1.4 report"
+    assert out_path == tmp_path / "report.pdf"
+    assert size == len(b"%PDF-1.4 report")
+    assert out_path.read_bytes() == b"%PDF-1.4 report"
 
 
-def test_get_file_info_direct_uses_user_token_client() -> None:
-    client, fake_bot_client = _make_client()
-    fake_search_client = _FakeWebClient()
-    fake_search_client._shares_by_file["F123"] = {}
-    client._search_client = fake_search_client
+def test_fetch_slack_file_interrupted_download_leaves_no_partial_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import urllib.request
+
+    client, _ = _make_client()
+    client.token = "SLACK_BOT_TOKEN"
+
+    class _InterruptedResponse(_FakeHTTPResponse):
+        def read(self, amt: int = -1) -> bytes:
+            chunk = super().read(amt)
+            if not chunk:
+                raise ConnectionResetError("connection reset")
+            return chunk
+
+    monkeypatch.setattr(
+        urllib.request,
+        "urlopen",
+        lambda *_args, **_kwargs: _InterruptedResponse(b"partial", "application/pdf"),
+    )
+
+    with pytest.raises(ConnectionResetError):
+        client._fetch_slack_file("https://files.slack.com/files-pri/T1-F1/report.pdf", tmp_path)
+
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_get_file_info_direct_fetches_file_metadata() -> None:
+    client, fake_web_client = _make_client()
+    fake_web_client._shares_by_file["F123"] = {}
 
     result = client.get_file_info_direct("f123")
 
     assert result["id"] == "F123"
-    assert fake_search_client.files_info_calls == [{"file": "F123"}]
-    assert fake_bot_client.files_info_calls == []
+    assert fake_web_client.files_info_calls == [{"file": "F123"}]
 
 
-def test_native_search_uses_dedicated_search_client() -> None:
-    client, fake_bot_client = _make_client()
-    fake_search_client = _FakeWebClient()
-    fake_search_client.api_call = lambda method, *, params: {  # type: ignore[method-assign]
+def test_native_search_formats_matches() -> None:
+    client, fake_web_client = _make_client()
+    fake_web_client.api_call = lambda method, *, params: {  # type: ignore[method-assign]
         "ok": True,
         "messages": {
             "matches": [
@@ -1769,7 +1865,6 @@ def test_native_search_uses_dedicated_search_client() -> None:
             ]
         },
     }
-    client._search_client = fake_search_client
     client._get_user_cache = lambda: {"U1": "alice", "U2": "bob"}  # type: ignore[method-assign]
 
     result = client._search_messages_native("deploy", max_results=5)
@@ -1787,7 +1882,6 @@ def test_native_search_uses_dedicated_search_client() -> None:
             "reply_count": 2,
         }
     ]
-    assert fake_bot_client.api_calls == []
 
 
 def test_sync_channel_history_uses_watermark_lookback() -> None:
@@ -1870,9 +1964,66 @@ def test_list_users_paginates_and_skips_deleted_by_default() -> None:
     ]
 
 
-def test_indexed_search_uses_company_context_database(monkeypatch):
-    monkeypatch.setenv("CENTAUR_POSTGRES_DSN", "postgresql://u:p@proxy:5432")
-    monkeypatch.delenv("COMPANY_CONTEXT_POSTGRES_DATABASE", raising=False)
+@pytest.mark.parametrize("emoji", ["pencil2", ":pencil2:", " :pencil2: "])
+def test_remove_reaction_preserves_target_and_normalizes_emoji(emoji) -> None:
+    client, web_client = _make_client()
+    web_client.reactions_remove = web_client.reactions_add
 
-    assert IndexedSlackClient().database_url == company_context_database_url()
-    assert IndexedSlackClient().database_url == "postgresql://u:p@proxy:5432/ai_v2"
+    result = client.remove_reaction("C1234567890", "1789546423.000001", emoji)
+
+    assert web_client.last_kwargs == {
+        "channel": "C1234567890",
+        "timestamp": "1789546423.000001",
+        "name": "pencil2",
+    }
+    assert result == {
+        "ok": True,
+        "channel": "C1234567890",
+        "ts": "1789546423.000001",
+        "name": "pencil2",
+        "removed": True,
+    }
+
+
+@pytest.mark.parametrize(
+    ("channel", "timestamp", "emoji"),
+    [
+        ("general", "123.456", "pencil2"),
+        ("U1234567890", "123.456", "pencil2"),
+        ("C1234567890", "not-a-timestamp", "pencil2"),
+        ("C1234567890", "123.456", "::"),
+        ("C1234567890", "123.456", "two words"),
+    ],
+)
+def test_remove_reaction_rejects_invalid_input_before_request(channel, timestamp, emoji) -> None:
+    client, web_client = _make_client()
+    web_client.reactions_remove = web_client.reactions_add
+    with pytest.raises(ValueError):
+        client.remove_reaction(channel, timestamp, emoji)
+    assert web_client.last_kwargs is None
+
+
+@pytest.mark.parametrize(
+    "error", ["no_reaction", "missing_scope", "message_not_found", "ratelimited"]
+)
+def test_remove_reaction_handles_slack_errors(monkeypatch, error) -> None:
+    client, web_client = _make_client()
+    web_client.reactions_remove = web_client.reactions_add
+    calls = []
+
+    def fail(**kwargs):
+        calls.append(kwargs)
+        raise _make_slack_error(error=error, status_code=429 if error == "ratelimited" else 200)
+
+    monkeypatch.setattr(web_client, "reactions_remove", fail)
+    if error == "no_reaction":
+        assert client.remove_reaction("C1234567890", "123.456", "pencil2")["removed"] is False
+    else:
+        expected = {
+            "missing_scope": SlackAuthError,
+            "message_not_found": RuntimeError,
+            "ratelimited": SlackRateLimitError,
+        }[error]
+        with pytest.raises(expected):
+            client.remove_reaction("C1234567890", "123.456", "pencil2")
+    assert len(calls) == 1

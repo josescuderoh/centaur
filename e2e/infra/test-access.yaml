@@ -1,6 +1,6 @@
 # Lets the test runner reach the release from the node: Postgres, to read the
-# durable session tables, and api-rs, for operator actions such as pausing a
-# session's sandbox. The chart's NetworkPolicies only admit release components,
+# durable session tables, api-rs, for operator actions such as pausing a
+# session's sandbox, and the console API, for operator changes to credentials. The chart's NetworkPolicies only admit release components,
 # so additive policies admit NodePort traffic, which arrives from the node.
 apiVersion: v1
 kind: Service
@@ -33,6 +33,25 @@ spec:
     - port: 8080
       targetPort: 8080
       nodePort: 30081
+---
+# The Console is served by api-rs. The Service keeps the Console's historical
+# port (3000) so E2E_CONSOLE_URL and console.publicUrl stay
+# http://127.0.0.1:30082, and forwards it to the api-rs port.
+apiVersion: v1
+kind: Service
+metadata:
+  name: e2e-console
+  namespace: centaur
+spec:
+  type: NodePort
+  selector:
+    app.kubernetes.io/name: centaur
+    app.kubernetes.io/instance: centaur
+    app.kubernetes.io/component: api-rs
+  ports:
+    - port: 3000
+      targetPort: 8080
+      nodePort: 30082
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy

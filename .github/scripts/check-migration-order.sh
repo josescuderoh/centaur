@@ -148,7 +148,7 @@ check_migrations() {
   fi
 }
 
-sqlx_crate="services/api-rs/crates/centaur-session-sqlx"
+sqlx_crate="crates/centaur-session-sqlx"
 check_migrations \
   "SQLx" \
   '^([0-9]+)_.+\.sql$' \
@@ -157,8 +157,8 @@ check_migrations \
   "${sqlx_crate}/search-migrations/postgres"
 
 check_migrations \
-  "Rails console" \
-  '^([0-9]+)_.+\.rb$' \
-  "services/console/db/migrate"
+  "Console SQLx" \
+  '^([0-9]+)_.+\.sql$' \
+  "crates/centaur-console-db/migrations"
 
 exit "${failed}"

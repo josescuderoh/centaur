@@ -1,16 +1,17 @@
+mod support;
+
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use codex_app_server_protocol::{JSONRPCMessage, ServerNotification};
-use harness_server::is_known_untyped_server_notification;
 use serde_json::{Value, json};
 use uuid::Uuid;
+
+use support::write_executable;
 
 const LONG_PROMPT: &str = "Write exactly 24 lines. Each line must be 'LONG_STREAM_DELTA_LINE_N: abcdefghijklmnopqrstuvwxyz 0123456789' where N is 01 through 24. Do not use markdown, bullets, tools, or extra text.";
 
@@ -326,12 +327,7 @@ fn fake_codex_blocks_mode_uses_openrouter_provider_when_model_is_configured() {
     let fake_codex = temp_path("fake-openrouter-codex.sh");
     let fake_codex_log = temp_path("fake-openrouter-codex-requests.jsonl");
     let script = fake_codex_app_server_script(&fake_codex_log);
-    std::fs::write(&fake_codex, script).expect("write fake codex script");
-    let mut permissions = std::fs::metadata(&fake_codex)
-        .expect("fake codex metadata")
-        .permissions();
-    permissions.set_mode(0o755);
-    std::fs::set_permissions(&fake_codex, permissions).expect("chmod fake codex script");
+    write_executable(&fake_codex, script);
 
     let mut bridge = BridgeProcess::spawn_harness_blocks_envs(
         Harness::Codex,
@@ -388,12 +384,7 @@ fn fake_codex_blocks_mode_uses_openrouter_provider_for_explicit_model_slug() {
     let fake_codex = temp_path("fake-openrouter-flag-codex.sh");
     let fake_codex_log = temp_path("fake-openrouter-flag-codex-requests.jsonl");
     let script = fake_codex_app_server_script(&fake_codex_log);
-    std::fs::write(&fake_codex, script).expect("write fake codex script");
-    let mut permissions = std::fs::metadata(&fake_codex)
-        .expect("fake codex metadata")
-        .permissions();
-    permissions.set_mode(0o755);
-    std::fs::set_permissions(&fake_codex, permissions).expect("chmod fake codex script");
+    write_executable(&fake_codex, script);
 
     let mut bridge = BridgeProcess::spawn_harness_blocks(
         Harness::Codex,
@@ -453,12 +444,7 @@ fn fake_codex_blocks_mode_resumes_thread_on_the_configured_model() {
     let fake_codex = temp_path("fake-resume-model-codex.sh");
     let fake_codex_log = temp_path("fake-resume-model-codex-requests.jsonl");
     let script = fake_codex_app_server_script(&fake_codex_log);
-    std::fs::write(&fake_codex, script).expect("write fake codex script");
-    let mut permissions = std::fs::metadata(&fake_codex)
-        .expect("fake codex metadata")
-        .permissions();
-    permissions.set_mode(0o755);
-    std::fs::set_permissions(&fake_codex, permissions).expect("chmod fake codex script");
+    write_executable(&fake_codex, script);
 
     let mut bridge = BridgeProcess::spawn_harness_blocks_envs(
         Harness::Codex,
@@ -512,12 +498,7 @@ fn fake_codex_blocks_mode_uses_bedrock_provider_when_selected() {
     let fake_codex = temp_path("fake-bedrock-codex.sh");
     let fake_codex_log = temp_path("fake-bedrock-codex-requests.jsonl");
     let script = fake_codex_app_server_script(&fake_codex_log);
-    std::fs::write(&fake_codex, script).expect("write fake codex script");
-    let mut permissions = std::fs::metadata(&fake_codex)
-        .expect("fake codex metadata")
-        .permissions();
-    permissions.set_mode(0o755);
-    std::fs::set_permissions(&fake_codex, permissions).expect("chmod fake codex script");
+    write_executable(&fake_codex, script);
 
     let mut bridge = BridgeProcess::spawn_harness_blocks(
         Harness::Codex,
@@ -624,6 +605,129 @@ fn fake_claude_blocks_mode_accepts_user_blocks_by_default() {
             .all(|line| response_id(&serde_json::from_str(line).expect("JSON stdout")).is_none()),
         "blocks mode should emit notifications only, not JSON-RPC responses"
     );
+}
+
+#[test]
+fn blocks_mode_runs_session_prompt_hooks_once_before_the_harness_starts() {
+    // A real overlay hook prints to stdout, which must never reach the protocol
+    // channel. The fake composer records each run and copies the hook output it
+    // is given into the prompt the fake harness reads.
+    let overlay = temp_path("session-prompt-overlay");
+    let hook = overlay.join("services/sandbox/hooks/session-prompt.sh");
+    std::fs::create_dir_all(hook.parent().expect("hook dir")).expect("create hook dir");
+    std::fs::write(&hook, "printf hooked\n").expect("write hook");
+    let prompt = temp_path("session-prompt.md");
+    let runs = temp_path("session-prompt-runs.log");
+    let composer = temp_path("fake-compose-system-prompt.sh");
+    write_executable(
+        &composer,
+        format!(
+            concat!(
+                "#!/bin/sh\n",
+                "echo \"$1 $2 $3\" >> {runs}\n",
+                "cat \"$4\" > {prompt}\n",
+                "echo not-json\n"
+            ),
+            runs = shell_quote(&runs),
+            prompt = shell_quote(&prompt),
+        ),
+    );
+    let fake_claude = format!(
+        concat!(
+            "text=$(cat {prompt}); ",
+            "printf '%s\\n' ",
+            "'{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"claude-session\"}}' ",
+            "\"{{\\\"type\\\":\\\"assistant\\\",\\\"is_partial\\\":false,\\\"message\\\":{{\\\"id\\\":\\\"msg_1\\\",\\\"content\\\":[{{\\\"type\\\":\\\"text\\\",\\\"text\\\":\\\"$text\\\"}}]}}}}\" ",
+            "\"{{\\\"type\\\":\\\"result\\\",\\\"subtype\\\":\\\"success\\\",\\\"result\\\":\\\"$text\\\"}}\""
+        ),
+        prompt = shell_quote(&prompt),
+    );
+    let overlay_path = overlay.to_string_lossy().into_owned();
+    let composer_path = composer.to_string_lossy().into_owned();
+
+    let mut bridge = BridgeProcess::spawn_harness_blocks_envs(
+        Harness::ClaudeCode,
+        Some(fake_claude),
+        None,
+        &[
+            ("CENTAUR_OVERLAY_REPO_DIRS", &overlay_path),
+            ("CENTAUR_COMPOSE_SYSTEM_PROMPT_BIN", &composer_path),
+        ],
+    );
+    let first = bridge.run_blocks_user_turn("first", Duration::from_secs(10));
+    let second = bridge.run_blocks_user_turn("second", Duration::from_secs(10));
+    bridge.finish_successfully();
+
+    assert_completed_turn(&first);
+    assert_eq!(first.text_from_deltas, "hooked");
+    assert_completed_turn(&second);
+    assert_eq!(
+        std::fs::read_to_string(&runs).expect("composer runs"),
+        "--target-prompt AGENTS.md --session-prompt\n"
+    );
+    for path in [&prompt, &runs, &composer] {
+        let _ = std::fs::remove_file(path);
+    }
+    let _ = std::fs::remove_dir_all(&overlay);
+}
+
+#[test]
+fn blocks_mode_recomposes_the_prompt_without_hook_output() {
+    // A warm sandbox composes its prompt at boot; an overlay prompt changed
+    // since then must still reach the first turn, even with no hook to run.
+    let overlay = temp_path("session-prompt-no-hook-overlay");
+    std::fs::create_dir_all(&overlay).expect("create overlay dir");
+    let prompt = temp_path("session-prompt-no-hook.md");
+    std::fs::write(&prompt, "boot").expect("write boot prompt");
+    let runs = temp_path("session-prompt-no-hook-runs.log");
+    let composer = temp_path("fake-compose-system-prompt-no-hook.sh");
+    write_executable(
+        &composer,
+        format!(
+            concat!(
+                "#!/bin/sh\n",
+                "echo \"$*\" >> {runs}\n",
+                "printf recomposed > {prompt}\n"
+            ),
+            runs = shell_quote(&runs),
+            prompt = shell_quote(&prompt),
+        ),
+    );
+    let fake_claude = format!(
+        concat!(
+            "text=$(cat {prompt}); ",
+            "printf '%s\\n' ",
+            "'{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"claude-session\"}}' ",
+            "\"{{\\\"type\\\":\\\"assistant\\\",\\\"is_partial\\\":false,\\\"message\\\":{{\\\"id\\\":\\\"msg_1\\\",\\\"content\\\":[{{\\\"type\\\":\\\"text\\\",\\\"text\\\":\\\"$text\\\"}}]}}}}\" ",
+            "\"{{\\\"type\\\":\\\"result\\\",\\\"subtype\\\":\\\"success\\\",\\\"result\\\":\\\"$text\\\"}}\""
+        ),
+        prompt = shell_quote(&prompt),
+    );
+    let overlay_path = overlay.to_string_lossy().into_owned();
+    let composer_path = composer.to_string_lossy().into_owned();
+
+    let mut bridge = BridgeProcess::spawn_harness_blocks_envs(
+        Harness::ClaudeCode,
+        Some(fake_claude),
+        None,
+        &[
+            ("CENTAUR_OVERLAY_REPO_DIRS", &overlay_path),
+            ("CENTAUR_COMPOSE_SYSTEM_PROMPT_BIN", &composer_path),
+        ],
+    );
+    let first = bridge.run_blocks_user_turn("first", Duration::from_secs(10));
+    bridge.finish_successfully();
+
+    assert_completed_turn(&first);
+    assert_eq!(first.text_from_deltas, "recomposed");
+    assert_eq!(
+        std::fs::read_to_string(&runs).expect("composer runs"),
+        "--target-prompt AGENTS.md\n"
+    );
+    for path in [&prompt, &runs, &composer] {
+        let _ = std::fs::remove_file(path);
+    }
+    let _ = std::fs::remove_dir_all(&overlay);
 }
 
 #[test]
@@ -756,12 +860,7 @@ fn fake_codex_blocks_mode_spawns_app_server_and_translates_user_blocks() {
     let fake_codex = temp_path("fake-codex.sh");
     let fake_codex_log = temp_path("fake-codex-requests.jsonl");
     let script = fake_codex_app_server_script(&fake_codex_log);
-    std::fs::write(&fake_codex, script).expect("write fake codex script");
-    let mut permissions = std::fs::metadata(&fake_codex)
-        .expect("fake codex metadata")
-        .permissions();
-    permissions.set_mode(0o755);
-    std::fs::set_permissions(&fake_codex, permissions).expect("chmod fake codex script");
+    write_executable(&fake_codex, script);
 
     let mut bridge = BridgeProcess::spawn_harness_blocks(
         Harness::Codex,
@@ -821,12 +920,7 @@ fn fake_codex_blocks_mode_queues_active_turns_in_order() {
     let fake_codex = temp_path("fake-queued-codex.sh");
     let fake_codex_log = temp_path("fake-queued-codex-requests.jsonl");
     let script = fake_codex_app_server_script(&fake_codex_log);
-    std::fs::write(&fake_codex, script).expect("write fake codex script");
-    let mut permissions = std::fs::metadata(&fake_codex)
-        .expect("fake codex metadata")
-        .permissions();
-    permissions.set_mode(0o755);
-    std::fs::set_permissions(&fake_codex, permissions).expect("chmod fake codex script");
+    write_executable(&fake_codex, script);
 
     let mut bridge = BridgeProcess::spawn_harness_blocks_envs(
         Harness::Codex,
@@ -889,12 +983,7 @@ fn fake_codex_blocks_mode_interrupts_active_turn() {
     let fake_codex = temp_path("fake-interruptible-codex.sh");
     let fake_codex_log = temp_path("fake-interruptible-codex-requests.jsonl");
     let script = fake_codex_interruptible_app_server_script(&fake_codex_log);
-    std::fs::write(&fake_codex, script).expect("write fake codex script");
-    let mut permissions = std::fs::metadata(&fake_codex)
-        .expect("fake codex metadata")
-        .permissions();
-    permissions.set_mode(0o755);
-    std::fs::set_permissions(&fake_codex, permissions).expect("chmod fake codex script");
+    write_executable(&fake_codex, script);
 
     let mut bridge = BridgeProcess::spawn_harness_blocks(
         Harness::Codex,
@@ -956,12 +1045,7 @@ fn fake_codex_blocks_mode_steers_active_turn() {
     let fake_codex = temp_path("fake-steerable-codex.sh");
     let fake_codex_log = temp_path("fake-steerable-codex-requests.jsonl");
     let script = fake_codex_app_server_script(&fake_codex_log);
-    std::fs::write(&fake_codex, script).expect("write fake codex script");
-    let mut permissions = std::fs::metadata(&fake_codex)
-        .expect("fake codex metadata")
-        .permissions();
-    permissions.set_mode(0o755);
-    std::fs::set_permissions(&fake_codex, permissions).expect("chmod fake codex script");
+    write_executable(&fake_codex, script);
 
     let mut bridge = BridgeProcess::spawn_harness_blocks_envs(
         Harness::Codex,
@@ -1020,17 +1104,275 @@ fn fake_codex_blocks_mode_steers_active_turn() {
     let _ = std::fs::remove_file(fake_codex_log);
 }
 
+/// A fake Claude Code that logs its stdin, answers the first prompt, and
+/// handles the steer it receives as `steer_body` (shell) describes.
+fn fake_claude_steer_script(log: &std::path::Path, steer_body: &str) -> String {
+    format!(
+        concat!(
+            "printf '%s\\n' '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"claude-session\"}}'; ",
+            "IFS= read -r prompt; printf '%s\\n' \"$prompt\" >> '{log}'; ",
+            "printf '%s\\n' '{{\"type\":\"stream_event\",\"event\":{{\"type\":\"message_start\",\"message\":{{\"id\":\"msg_1\",\"content\":[]}}}}}}'; ",
+            "IFS= read -r steer; printf '%s\\n' \"$steer\" >> '{log}'; ",
+            "uuid=$(printf '%s' \"$steer\" | sed -n 's/.*\"uuid\":\"\\([^\"]*\\)\".*/\\1/p'); ",
+            "replay=\"{{\\\"type\\\":\\\"user\\\",\\\"isReplay\\\":true,\\\"uuid\\\":\\\"$uuid\\\",\\\"message\\\":{{\\\"role\\\":\\\"user\\\",\\\"content\\\":[{{\\\"type\\\":\\\"text\\\",\\\"text\\\":\\\"steer\\\"}}]}}}}\"; ",
+            "{steer_body} ",
+            "while IFS= read -r line; do printf '%s\\n' \"$line\" >> '{log}'; done"
+        ),
+        log = log.display(),
+        steer_body = steer_body,
+    )
+}
+
+fn logged_lines(log: &std::path::Path) -> Vec<Value> {
+    std::fs::read_to_string(log)
+        .expect("read fake stdin log")
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("fake stdin JSON"))
+        .collect()
+}
+
+#[test]
+fn fake_claude_blocks_mode_folds_a_steer_into_the_active_turn() {
+    // Claude Code takes the steer in at its next tool result and echoes it,
+    // then ends the turn with one `result` answering both.
+    let log = temp_path("fake-claude-fold-stdin.jsonl");
+    let fake_claude = fake_claude_steer_script(
+        &log,
+        concat!(
+            "printf '%s\\n' \"$replay\" ",
+            "'{\"type\":\"assistant\",\"is_partial\":false,\"message\":{\"id\":\"msg_1\",\"stop_reason\":\"end_turn\",\"content\":[{\"type\":\"text\",\"text\":\"did both\"}]}}' ",
+            "'{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"did both\"}';"
+        ),
+    );
+    let mut bridge =
+        BridgeProcess::spawn_harness_blocks(Harness::ClaudeCode, Some(fake_claude), None);
+    let turn = bridge.run_blocks_steered_turn("start", "also this", Duration::from_secs(10));
+    bridge.finish_successfully();
+
+    assert_completed_turn(&turn);
+    assert_eq!(turn.text_from_deltas, "did both");
+    assert_eq!(turn.turn_completed_count, 1);
+    assert_eq!(
+        turn.user_message_client_ids,
+        vec![None, Some("steer-message-1".to_string())]
+    );
+    let lines = logged_lines(&log);
+    assert_eq!(lines.len(), 2, "stdin={lines:?}");
+    assert_eq!(lines[1]["message"]["content"][0]["text"], "also this");
+    assert!(
+        lines[1]["uuid"]
+            .as_str()
+            .is_some_and(|uuid| !uuid.is_empty())
+    );
+    let _ = std::fs::remove_file(log);
+}
+
+#[test]
+fn fake_claude_blocks_mode_keeps_a_follow_up_steer_answer_in_the_turn() {
+    // No tool result is left to carry the steer, so Claude Code ends its turn
+    // and answers the steer in a follow-up turn of its own; both belong to
+    // the one Centaur turn (and so to the api-rs execution).
+    let log = temp_path("fake-claude-follow-up-stdin.jsonl");
+    let fake_claude = fake_claude_steer_script(
+        &log,
+        concat!(
+            "printf '%s\\n' ",
+            "'{\"type\":\"assistant\",\"is_partial\":false,\"message\":{\"id\":\"msg_1\",\"stop_reason\":\"end_turn\",\"content\":[{\"type\":\"text\",\"text\":\"first part\"}]}}' ",
+            "'{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"first part\"}' ",
+            "'{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"claude-session\"}' ",
+            "\"$replay\" ",
+            "'{\"type\":\"stream_event\",\"event\":{\"type\":\"message_start\",\"message\":{\"id\":\"msg_2\",\"content\":[]}}}' ",
+            "'{\"type\":\"assistant\",\"is_partial\":false,\"message\":{\"id\":\"msg_2\",\"stop_reason\":\"end_turn\",\"content\":[{\"type\":\"text\",\"text\":\"steered\"}]}}' ",
+            "'{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"steered\"}';"
+        ),
+    );
+    let mut bridge =
+        BridgeProcess::spawn_harness_blocks(Harness::ClaudeCode, Some(fake_claude), None);
+    let turn = bridge.run_blocks_steered_turn("start", "also this", Duration::from_secs(10));
+    bridge.finish_successfully();
+
+    assert_completed_turn(&turn);
+    assert_eq!(turn.turn_completed_count, 1);
+    assert!(turn.text_from_deltas.contains("first part"), "{turn:?}");
+    assert!(turn.text_from_deltas.ends_with("steered"), "{turn:?}");
+    assert_eq!(
+        turn.user_message_client_ids,
+        vec![None, Some("steer-message-1".to_string())]
+    );
+    let _ = std::fs::remove_file(log);
+}
+
+#[test]
+fn fake_claude_blocks_mode_resets_turn_state_when_a_held_steer_respawns_the_process() {
+    // The errored turn leaves a native steer unanswered, so the process is
+    // replaced. The held steer's answer must not be swallowed by that dead
+    // process's outstanding-steer state.
+    let log = temp_path("fake-claude-held-steer-respawn-stdin.jsonl");
+    let fake_claude = format!(
+        concat!(
+            "printf '%s\\n' '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"claude-session\"}}'; ",
+            "while IFS= read -r line; do printf '%s\\n' \"$line\" >> '{log}'; ",
+            "case \"$line\" in ",
+            "*'\"text\":\"steer one\"'*) ",
+            "printf '%s\\n' '{{\"type\":\"assistant\",\"is_partial\":false,\"message\":{{\"id\":\"msg_1\",\"stop_reason\":\"end_turn\",\"content\":[{{\"type\":\"text\",\"text\":\"first part\"}}]}}}}'; ",
+            "sleep 0.5; ",
+            "printf '%s\\n' '{{\"type\":\"result\",\"subtype\":\"error_during_execution\",\"is_error\":true,\"result\":\"boom\"}}';; ",
+            "*'\"text\":\"steer two\"'*) ",
+            "printf '%s\\n' '{{\"type\":\"assistant\",\"is_partial\":false,\"message\":{{\"id\":\"msg_2\",\"stop_reason\":\"end_turn\",\"content\":[{{\"type\":\"text\",\"text\":\"steered\"}}]}}}}'; ",
+            "printf '%s\\n' '{{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"steered\"}}';; ",
+            "esac; done"
+        ),
+        log = log.display(),
+    );
+    let mut bridge =
+        BridgeProcess::spawn_harness_blocks(Harness::ClaudeCode, Some(fake_claude), None);
+    bridge.send(json!({
+        "type": "user",
+        "thread_key": "slack:C123:123.456",
+        "trace_metadata": {"source": "slackbotv2", "action": "execute"},
+        "message": {"role": "user", "content": [{"type": "text", "text": "start"}]},
+    }));
+    bridge.send(json!({
+        "type": "user",
+        "thread_key": "slack:C123:123.456",
+        "trace_metadata": {"source": "session.append_messages", "action": "steer_active_execution"},
+        "client_user_message_id": "steer-message-1",
+        "message": {"role": "user", "content": [{"type": "text", "text": "steer one"}]},
+    }));
+    // The first steer is native; this one arrives after Claude Code's final
+    // assistant message and is held for the next native turn.
+    std::thread::sleep(Duration::from_millis(250));
+    bridge.send(json!({
+        "type": "user",
+        "thread_key": "slack:C123:123.456",
+        "trace_metadata": {"source": "session.append_messages", "action": "steer_active_execution"},
+        "client_user_message_id": "steer-message-2",
+        "message": {"role": "user", "content": [{"type": "text", "text": "steer two"}]},
+    }));
+    let turn = bridge.read_blocks_turn(Instant::now() + Duration::from_secs(10));
+    bridge.finish_successfully();
+
+    assert_eq!(turn.terminal_status.as_deref(), Some("failed"));
+    assert_eq!(turn.terminal_error.as_deref(), Some("boom"), "{turn:?}");
+    assert_eq!(turn.turn_completed_count, 1);
+    assert_eq!(turn.text_from_deltas, "first partsteered");
+    assert_eq!(
+        turn.user_message_client_ids,
+        vec![
+            None,
+            Some("steer-message-1".to_string()),
+            Some("steer-message-2".to_string())
+        ]
+    );
+    let lines = logged_lines(&log);
+    assert_eq!(lines.len(), 3, "stdin={lines:?}");
+    assert_eq!(lines[1]["message"]["content"][0]["text"], "steer one");
+    assert_eq!(lines[2]["message"]["content"][0]["text"], "steer two");
+    let _ = std::fs::remove_file(log);
+}
+
+#[test]
+fn fake_amp_blocks_mode_continues_the_turn_with_a_held_steer() {
+    // Amp's turn ends at its terminal stop, so a steer waits for it and is
+    // sent as Amp's next native turn, which this turn continues into.
+    let log = temp_path("fake-amp-held-steer-stdin.jsonl");
+    let fake_amp = format!(
+        concat!(
+            "printf '%s\\n' '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"T-amp-session\"}}'; ",
+            "IFS= read -r prompt; printf '%s\\n' \"$prompt\" >> '{log}'; ",
+            "sleep 1; ",
+            "printf '%s\\n' '{{\"type\":\"assistant\",\"is_partial\":false,\"message\":{{\"id\":\"msg_1\",\"stop_reason\":\"end_turn\",\"content\":[{{\"type\":\"text\",\"text\":\"first part\"}}]}}}}'; ",
+            "IFS= read -r steer; printf '%s\\n' \"$steer\" >> '{log}'; ",
+            "printf '%s\\n' '{{\"type\":\"assistant\",\"is_partial\":false,\"message\":{{\"id\":\"msg_2\",\"stop_reason\":\"end_turn\",\"content\":[{{\"type\":\"text\",\"text\":\"steered\"}}]}}}}'; ",
+            "while IFS= read -r line; do printf '%s\\n' \"$line\" >> '{log}'; done"
+        ),
+        log = log.display(),
+    );
+    let mut bridge = BridgeProcess::spawn_harness_blocks(Harness::Amp, Some(fake_amp), None);
+    let turn = bridge.run_blocks_steered_turn("start", "also this", Duration::from_secs(10));
+    bridge.finish_successfully();
+
+    assert_completed_turn(&turn);
+    assert_eq!(turn.turn_completed_count, 1);
+    assert_eq!(turn.text_from_deltas, "first partsteered");
+    assert_eq!(
+        turn.user_message_client_ids,
+        vec![None, Some("steer-message-1".to_string())]
+    );
+    let lines = logged_lines(&log);
+    assert_eq!(lines.len(), 2, "stdin={lines:?}");
+    assert!(
+        lines[1].get("steer").is_none(),
+        "held steer is a plain turn"
+    );
+    assert_eq!(lines[1]["message"]["content"][0]["text"], "also this");
+    let _ = std::fs::remove_file(log);
+}
+
+#[test]
+fn fake_amp_blocks_mode_runs_multiple_held_steers_one_native_turn_at_a_time() {
+    // A second held steer must wait for the first one's native turn instead of
+    // being written to an Amp process that already answered the first.
+    let log = temp_path("fake-amp-held-steers-stdin.jsonl");
+    let fake_amp = format!(
+        concat!(
+            "printf '%s\\n' '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"T-amp-session\"}}'; ",
+            "IFS= read -r prompt; printf '%s\\n' \"$prompt\" >> '{log}'; ",
+            "sleep 1; ",
+            "printf '%s\\n' '{{\"type\":\"assistant\",\"is_partial\":false,\"message\":{{\"id\":\"msg_1\",\"stop_reason\":\"end_turn\",\"content\":[{{\"type\":\"text\",\"text\":\"first part\"}}]}}}}'; ",
+            "IFS= read -r steer; printf '%s\\n' \"$steer\" >> '{log}'; ",
+            "printf '%s\\n' '{{\"type\":\"assistant\",\"is_partial\":false,\"message\":{{\"id\":\"msg_2\",\"stop_reason\":\"end_turn\",\"content\":[{{\"type\":\"text\",\"text\":\"steered one\"}}]}}}}'; ",
+            "IFS= read -r steer; printf '%s\\n' \"$steer\" >> '{log}'; ",
+            "printf '%s\\n' '{{\"type\":\"assistant\",\"is_partial\":false,\"message\":{{\"id\":\"msg_3\",\"stop_reason\":\"end_turn\",\"content\":[{{\"type\":\"text\",\"text\":\"steered two\"}}]}}}}'; ",
+            "while IFS= read -r line; do printf '%s\\n' \"$line\" >> '{log}'; done"
+        ),
+        log = log.display(),
+    );
+    let mut bridge = BridgeProcess::spawn_harness_blocks(Harness::Amp, Some(fake_amp), None);
+    bridge.send(json!({
+        "type": "user",
+        "thread_key": "slack:C123:123.456",
+        "trace_metadata": {"source": "slackbotv2", "action": "execute"},
+        "message": {"role": "user", "content": [{"type": "text", "text": "start"}]},
+    }));
+    for (index, steer) in ["also this", "and this"].into_iter().enumerate() {
+        bridge.send(json!({
+            "type": "user",
+            "thread_key": "slack:C123:123.456",
+            "trace_metadata": {"source": "session.append_messages", "action": "steer_active_execution"},
+            "client_user_message_id": format!("steer-message-{}", index + 1),
+            "message": {"role": "user", "content": [{"type": "text", "text": steer}]},
+        }));
+    }
+    let turn = bridge.read_blocks_turn(Instant::now() + Duration::from_secs(10));
+    bridge.finish_successfully();
+
+    assert_completed_turn(&turn);
+    assert_eq!(turn.turn_completed_count, 1);
+    assert_eq!(turn.text_from_deltas, "first partsteered onesteered two");
+    assert_eq!(
+        turn.user_message_client_ids,
+        vec![
+            None,
+            Some("steer-message-1".to_string()),
+            Some("steer-message-2".to_string())
+        ]
+    );
+    let lines = logged_lines(&log);
+    assert_eq!(lines.len(), 3, "stdin={lines:?}");
+    for (line, steer) in lines[1..].iter().zip(["also this", "and this"]) {
+        assert!(line.get("steer").is_none(), "held steer is a plain turn");
+        assert_eq!(line["message"]["content"][0]["text"], steer);
+    }
+    let _ = std::fs::remove_file(log);
+}
+
 #[test]
 fn fake_codex_blocks_mode_forwards_traceparent_to_app_server_requests() {
     let fake_codex = temp_path("fake-codex-trace.sh");
     let fake_codex_log = temp_path("fake-codex-trace-requests.jsonl");
     let script = fake_codex_app_server_script(&fake_codex_log);
-    std::fs::write(&fake_codex, script).expect("write fake codex script");
-    let mut permissions = std::fs::metadata(&fake_codex)
-        .expect("fake codex metadata")
-        .permissions();
-    permissions.set_mode(0o755);
-    std::fs::set_permissions(&fake_codex, permissions).expect("chmod fake codex script");
+    write_executable(&fake_codex, script);
 
     let traceparent = "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01";
     let mut bridge = BridgeProcess::spawn_harness_blocks(
@@ -1084,12 +1426,7 @@ fn fake_codex_blocks_mode_forwards_reasoning_as_turn_start_effort() {
     let fake_codex = temp_path("fake-codex-effort.sh");
     let fake_codex_log = temp_path("fake-codex-effort-requests.jsonl");
     let script = fake_codex_app_server_script(&fake_codex_log);
-    std::fs::write(&fake_codex, script).expect("write fake codex script");
-    let mut permissions = std::fs::metadata(&fake_codex)
-        .expect("fake codex metadata")
-        .permissions();
-    permissions.set_mode(0o755);
-    std::fs::set_permissions(&fake_codex, permissions).expect("chmod fake codex script");
+    write_executable(&fake_codex, script);
 
     let mut bridge = BridgeProcess::spawn_harness_blocks(
         Harness::Codex,
@@ -1274,6 +1611,7 @@ fn turn_interrupt_rejects_wrong_thread_and_turn_without_killing_process() {
 
     let interrupted = bridge.run_turn_with_rejected_interrupts(
         &thread_id,
+        &start_log,
         3,
         4,
         5,
@@ -1491,6 +1829,9 @@ struct TurnCapture {
     delta_text_by_item: HashMap<String, String>,
     terminal_status: Option<String>,
     terminal_error: Option<String>,
+    /// `clientId` of each completed userMessage item, in order.
+    user_message_client_ids: Vec<Option<String>>,
+    turn_completed_count: usize,
 }
 
 fn run_bridge_turn(config: BridgeTurnConfig) -> BridgeRun {
@@ -1629,6 +1970,8 @@ impl BridgeProcess {
         for env_key in [
             "CENTAUR_CLAUDE_APP_BRIDGE_COMMAND",
             "CENTAUR_AMP_APP_BRIDGE_COMMAND",
+            "CENTAUR_COMPOSE_SYSTEM_PROMPT_BIN",
+            "CENTAUR_OVERLAY_REPO_DIRS",
             "CODEX_MODEL",
             "CODEX_MODEL_PROVIDER",
             "FAKE_CODEX_TURN_DELAY",
@@ -1884,9 +2227,12 @@ impl BridgeProcess {
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// Interrupts only after the harness has written `started_marker`, so a
+    /// slow spawn cannot be killed before it records its start.
     fn run_turn_with_rejected_interrupts(
         &mut self,
         thread_id: &str,
+        started_marker: &Path,
         request_id: i64,
         wrong_thread_interrupt_request_id: i64,
         wrong_turn_interrupt_request_id: i64,
@@ -1974,6 +2320,14 @@ impl BridgeProcess {
                     && !wrong_thread_interrupt_sent
                     && !capture.turn_id.is_empty()
                 {
+                    while !started_marker.exists() {
+                        assert!(
+                            Instant::now() < deadline,
+                            "harness never wrote {}",
+                            started_marker.display()
+                        );
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
                     self.send(json!({
                         "id": wrong_thread_interrupt_request_id,
                         "method": "turn/interrupt",
@@ -2256,6 +2610,13 @@ impl TurnCapture {
                     .get("params")
                     .and_then(|params| params.get("item"))
                     .expect("completed item");
+                if item.get("type").and_then(Value::as_str) == Some("userMessage") {
+                    self.user_message_client_ids.push(
+                        item.get("clientId")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
+                    );
+                }
                 if item.get("type").and_then(Value::as_str) == Some("agentMessage") {
                     let item_id = item
                         .get("id")
@@ -2270,6 +2631,7 @@ impl TurnCapture {
                 }
             }
             "turn/completed" => {
+                self.turn_completed_count += 1;
                 self.terminal_status = value
                     .pointer("/params/turn/status")
                     .and_then(Value::as_str)
@@ -2507,27 +2869,24 @@ impl RawProcess {
     }
 }
 
+/// Checks the JSON-RPC envelope of a line of app-server stdout. Payload shapes
+/// are checked against the Codex types in `crates/harness-server-conformance`.
 fn validate_jsonrpc_value(value: &Value, allow_error: bool) {
-    let message: JSONRPCMessage =
-        serde_json::from_value(value.clone()).expect("valid JSON-RPC message");
-    match message {
-        JSONRPCMessage::Notification(notification) => {
-            let method = notification.method.clone();
-            if !is_known_untyped_server_notification(&method) {
-                ServerNotification::try_from(notification).unwrap_or_else(|error| {
-                    panic!(
-                        "notification is not a typed Codex App Server V2 notification: {error}; value={value}"
-                    )
-                });
-            }
-        }
-        JSONRPCMessage::Response(_) => {}
-        JSONRPCMessage::Error(error) => {
-            assert!(allow_error, "app-server returned JSON-RPC error: {error:?}");
-        }
-        JSONRPCMessage::Request(request) => {
-            panic!("app-server emitted unexpected request: {request:?}")
-        }
+    let has_id = value.get("id").is_some();
+    if value.get("method").is_some() {
+        assert!(!has_id, "app-server emitted unexpected request: {value}");
+        assert!(
+            value.get("params").is_some_and(Value::is_object),
+            "notification without params: {value}"
+        );
+    } else if let Some(error) = value.get("error") {
+        assert!(has_id, "JSON-RPC error without id: {value}");
+        assert!(allow_error, "app-server returned JSON-RPC error: {error}");
+    } else {
+        assert!(
+            has_id && value.get("result").is_some(),
+            "not a JSON-RPC message: {value}"
+        );
     }
 }
 
@@ -2701,10 +3060,7 @@ fn fake_codex_handles_resolved_and_unresolved_citations_in_both_modes() {
                 &format!("\"items\":[{sources},{{\"type\":\"agentMessage\""),
             );
         }
-        std::fs::write(&fake_codex, script).expect("write fake codex script");
-        let mut permissions = std::fs::metadata(&fake_codex).unwrap().permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&fake_codex, permissions).unwrap();
+        write_executable(&fake_codex, script);
         let extra_env = Some(("CODEX_BIN", fake_codex.to_str().unwrap()));
         let mut bridge = if blocks {
             BridgeProcess::spawn_harness_blocks(Harness::Codex, None, extra_env)
@@ -2751,6 +3107,317 @@ fn fake_codex_handles_resolved_and_unresolved_citations_in_both_modes() {
     }
 }
 
+/// The shared fake app-server, plus prompt-triggered exits for recovery tests.
+fn spawn_fake_codex_recovery(name: &str) -> (BridgeProcess, PathBuf, PathBuf) {
+    let fake_codex = temp_path(&format!("{name}.sh"));
+    let log = temp_path(&format!("{name}-requests.jsonl"));
+    let script = fake_codex_app_server_script(&log)
+        .replace(
+            "request_id() {",
+            "echo $$ > \"$log.pid\"\nprintf '%s\\n' \"$*\" >> \"$log.args\"\n\nrequest_id() {",
+        )
+        .replace(
+            "    *'\"method\":\"turn/start\"'*)\n",
+            "    *'\"method\":\"turn/start\"'*)\n      case \"$line\" in *'die mid turn'*) exit 7;; esac\n",
+        )
+        .replace(
+            "      fi\n      ;;",
+            "      fi\n      case \"$line\" in *'exit after turn'*) exit 0;; esac\n      ;;",
+        );
+    write_executable(&fake_codex, script);
+    let bridge = BridgeProcess::spawn_harness_blocks(
+        Harness::Codex,
+        None,
+        Some(("CODEX_BIN", fake_codex.to_str().unwrap())),
+    );
+    (bridge, fake_codex, log)
+}
+
+/// Makes the fake app-server report each thread's provider, give every fork a
+/// new id (`<parent>.<provider>`), and stream a turn only on the thread it was
+/// started on, so a harness that keeps using a stale thread id never completes.
+fn track_fake_codex_thread_providers(fake_codex: &Path) {
+    let script = std::fs::read_to_string(fake_codex).unwrap();
+    let provider =
+        r#"provider=$(printf '%s' "$line" | sed -n 's/.*"modelProvider":"\([^" ]*\)".*/\1/p')"#;
+    let thread = r#"tid=$(printf '%s' "$line" | sed -n 's/.*"threadId":"\([^"]*\)".*/\1/p')"#;
+    let script = script
+        .replace(
+            "    *'\"method\":\"thread/start\"'*)\n      id=$(request_id \"$line\")\n      printf '{\"id\":%s,\"result\":{\"thread\":{\"id\":\"thread-1\"}}}\\n' \"$id\"\n",
+            &format!(
+                "    *'\"method\":\"thread/start\"'*)\n      id=$(request_id \"$line\")\n      {provider}\n      printf '{{\"id\":%s,\"result\":{{\"thread\":{{\"id\":\"thread-1\"}},\"modelProvider\":\"%s\"}}}}\\n' \"$id\" \"$provider\"\n"
+            ),
+        )
+        .replace(
+            "    *'\"method\":\"thread/resume\"'*|*'\"method\":\"thread/fork\"'*)\n      id=$(request_id \"$line\")\n      printf '{\"id\":%s,\"result\":{\"thread\":{\"id\":\"thread-1\"}}}\\n' \"$id\"\n",
+            &format!(
+                "    *'\"method\":\"thread/resume\"'*|*'\"method\":\"thread/fork\"'*)\n      id=$(request_id \"$line\")\n      {provider}\n      {thread}\n      case \"$line\" in *'\"method\":\"thread/fork\"'*) tid=\"$tid.$provider\";; esac\n      printf '{{\"id\":%s,\"result\":{{\"thread\":{{\"id\":\"%s\"}},\"modelProvider\":\"%s\"}}}}\\n' \"$id\" \"$tid\" \"$provider\"\n"
+            ),
+        );
+    let turn_start = "    *'\"method\":\"turn/start\"'*)\n";
+    let turn_steer = "    *'\"method\":\"turn/steer\"'*)\n";
+    let (head, rest) = script.split_once(turn_start).unwrap();
+    let (turn, tail) = rest.split_once(turn_steer).unwrap();
+    let turn = turn.replace(r#""threadId":"thread-1""#, r#""threadId":"'"$tid"'""#);
+    let script = format!("{head}{turn_start}      {thread}\n{turn}{turn_steer}{tail}");
+    assert!(
+        script.contains("tid=\"$tid.$provider\""),
+        "fake app-server fork patch did not apply"
+    );
+    write_executable(fake_codex, script);
+}
+
+fn read_requests(log: &Path) -> Vec<Value> {
+    std::fs::read_to_string(log)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+fn count_method(requests: &[Value], method: &str) -> usize {
+    requests.iter().filter(|v| v["method"] == method).count()
+}
+
+/// Waits until the fake app-server has exited (a zombie counts: the harness reaps it).
+fn wait_for_fake_codex_exit(log: &Path) {
+    let pid_path = format!("{}.pid", log.display());
+    let pid = std::fs::read_to_string(pid_path).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let output = Command::new("ps")
+            .args(["-o", "stat=", "-p", pid.trim()])
+            .output()
+            .unwrap();
+        let stat = String::from_utf8_lossy(&output.stdout);
+        if stat.trim().is_empty() || stat.trim().starts_with('Z') {
+            return;
+        }
+        assert!(Instant::now() < deadline, "fake codex did not exit");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn fake_codex_blocks_mode_switches_provider_by_forking_the_thread() {
+    let (mut bridge, fake_codex, log) = spawn_fake_codex_recovery("fake-provider-switch");
+    track_fake_codex_thread_providers(&fake_codex);
+    let user_line = |provider: &str, model: &str, text: &str| {
+        json!({
+            "type": "user", "provider": provider, "model": model,
+            "message": {"role": "user", "content": [{"type": "text", "text": text}]},
+        })
+    };
+    for (provider, model, text) in [
+        ("original", "original-model", "continue"),
+        ("other", "other-model", "continue"),
+        // The app-server exits after this turn, so the next one must resume the fork.
+        ("other", "other-model", "exit after turn"),
+        ("other", "other-model", "continue"),
+        ("openai", "default-model", "continue"),
+    ] {
+        assert_completed_turn(
+            &bridge.run_blocks_user_line(user_line(provider, model, text), Duration::from_secs(10)),
+        );
+        if text == "exit after turn" {
+            wait_for_fake_codex_exit(&log);
+        }
+    }
+    bridge.finish_successfully();
+    let requests = read_requests(&log);
+    let thread_ids = |method: &str| {
+        requests
+            .iter()
+            .filter(|request| request["method"] == method)
+            .map(|request| request["params"]["threadId"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(count_method(&requests, "initialize"), 4);
+    assert_eq!(count_method(&requests, "thread/start"), 1);
+    // Codex rejects resuming a thread on another provider; a switch forks it,
+    // and every later request uses the fork's id.
+    assert_eq!(thread_ids("thread/fork"), ["thread-1", "thread-1.other"]);
+    assert_eq!(thread_ids("thread/resume"), ["thread-1.other"]);
+    assert_eq!(
+        thread_ids("turn/start"),
+        [
+            "thread-1",
+            "thread-1.other",
+            "thread-1.other",
+            "thread-1.other",
+            "thread-1.other.openai",
+        ]
+    );
+    let fork = requests
+        .iter()
+        .find(|request| request["method"] == "thread/fork")
+        .unwrap();
+    assert_eq!(fork["params"]["modelProvider"], "other");
+    assert_eq!(fork["params"]["model"], "other-model");
+    // Codex admits input only on the provider its app-server was launched on.
+    let launches = std::fs::read_to_string(format!("{}.args", log.display())).unwrap();
+    assert_eq!(
+        launches.lines().collect::<Vec<_>>(),
+        [
+            r#"app-server --listen stdio:// -c model_provider="original""#,
+            r#"app-server --listen stdio:// -c model_provider="other""#,
+            r#"app-server --listen stdio:// -c model_provider="other""#,
+            r#"app-server --listen stdio:// -c model_provider="openai""#,
+        ]
+    );
+    let _ = std::fs::remove_file(format!("{}.args", log.display()));
+    let _ = std::fs::remove_file(fake_codex);
+    let _ = std::fs::remove_file(log);
+}
+
+#[test]
+fn fake_codex_blocks_mode_resolves_default_provider_for_a_new_model_without_provider() {
+    let (mut bridge, fake_codex, log) = spawn_fake_codex_recovery("fake-provider-default");
+    track_fake_codex_thread_providers(&fake_codex);
+    let user_line = |provider: Option<&str>, model: Option<&str>| {
+        let mut line = json!({
+            "type": "user",
+            "message": {"role": "user", "content": [{"type": "text", "text": "continue"}]},
+        });
+        if let Some(provider) = provider {
+            line["provider"] = json!(provider);
+        }
+        if let Some(model) = model {
+            line["model"] = json!(model);
+        }
+        line
+    };
+    for (provider, model) in [
+        (Some("private"), Some("private-model")),
+        // Same model, no provider: stays on the thread's provider.
+        (None, Some("private-model")),
+        (None, None),
+        // New model, no provider: the harness resolves its default route.
+        (None, Some("default-model")),
+        (None, Some("default-model")),
+    ] {
+        assert_completed_turn(
+            &bridge.run_blocks_user_line(user_line(provider, model), Duration::from_secs(10)),
+        );
+    }
+    bridge.finish_successfully();
+    let requests = read_requests(&log);
+    assert_eq!(count_method(&requests, "thread/start"), 1);
+    assert_eq!(count_method(&requests, "thread/fork"), 1);
+    assert_eq!(count_method(&requests, "turn/start"), 5);
+    let fork = requests
+        .iter()
+        .find(|request| request["method"] == "thread/fork")
+        .unwrap();
+    assert_eq!(fork["params"]["modelProvider"], "openai");
+    assert_eq!(fork["params"]["model"], "default-model");
+    let _ = std::fs::remove_file(fake_codex);
+    let _ = std::fs::remove_file(log);
+}
+
+#[test]
+fn fake_codex_blocks_mode_does_not_send_turn_if_provider_resume_is_unconfirmed() {
+    let (mut bridge, fake_codex, log) = spawn_fake_codex_recovery("fake-provider-unconfirmed");
+    assert_completed_turn(&bridge.run_blocks_user_turn("first", Duration::from_secs(10)));
+    bridge.send(json!({
+        "type": "user", "provider": "other", "model": "other-model",
+        "message": {"role": "user", "content": [{"type": "text", "text": "must not run"}]},
+    }));
+    let value = bridge.read_json(Instant::now() + Duration::from_secs(10));
+    assert_eq!(value["method"], "error", "{value}");
+    assert!(
+        value["params"]["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("did not switch"),
+        "{value}"
+    );
+    assert_eq!(value["params"]["willRetry"], false);
+    assert_eq!(count_method(&read_requests(&log), "turn/start"), 1);
+    assert_completed_turn(
+        &bridge.run_blocks_user_turn("continue original", Duration::from_secs(10)),
+    );
+    bridge.finish_successfully();
+    assert_eq!(count_method(&read_requests(&log), "thread/start"), 1);
+    assert_eq!(count_method(&read_requests(&log), "turn/start"), 2);
+    let _ = std::fs::remove_file(fake_codex);
+    let _ = std::fs::remove_file(log);
+}
+
+#[test]
+fn fake_codex_blocks_mode_resumes_thread_after_app_server_exits_between_turns() {
+    let (mut bridge, fake_codex, log) = spawn_fake_codex_recovery("fake-idle-exit-codex");
+    for _ in 0..2 {
+        let turn = bridge.run_blocks_user_turn("exit after turn", Duration::from_secs(10));
+        assert_completed_turn(&turn);
+        wait_for_fake_codex_exit(&log);
+    }
+    let turn = bridge.run_blocks_user_turn("after restart", Duration::from_secs(10));
+    bridge.finish_successfully();
+    assert_completed_turn(&turn);
+
+    let requests = read_requests(&log);
+    assert_eq!(count_method(&requests, "thread/start"), 1);
+    assert_eq!(count_method(&requests, "turn/start"), 3);
+    let start = requests
+        .iter()
+        .find(|v| v["method"] == "thread/start")
+        .unwrap();
+    let resumes: Vec<_> = requests
+        .iter()
+        .filter(|v| v["method"] == "thread/resume")
+        .collect();
+    assert_eq!(resumes.len(), 2);
+    for resume in resumes {
+        assert_eq!(resume["params"]["threadId"], "thread-1");
+        assert_eq!(
+            resume["params"]["modelProvider"],
+            start["params"]["modelProvider"]
+        );
+    }
+    let _ = std::fs::remove_file(fake_codex);
+    let _ = std::fs::remove_file(log);
+}
+
+#[test]
+fn fake_codex_blocks_mode_fails_disconnected_turn_without_replay_then_resumes() {
+    let (mut bridge, fake_codex, log) = spawn_fake_codex_recovery("fake-mid-turn-exit-codex");
+    assert_completed_turn(&bridge.run_blocks_user_turn("first", Duration::from_secs(10)));
+
+    bridge.send(json!({
+        "type": "user",
+        "message": {"role": "user", "content": [{"type": "text", "text": "die mid turn"}]},
+    }));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let value = bridge.read_json(deadline);
+        assert_ne!(
+            value["method"], "turn/completed",
+            "disconnected turn must not succeed"
+        );
+        if value["method"] == "error" {
+            assert_eq!(value["params"]["willRetry"], false);
+            break;
+        }
+    }
+
+    let turn = bridge.run_blocks_user_turn("after restart", Duration::from_secs(10));
+    bridge.finish_successfully();
+    assert_completed_turn(&turn);
+
+    let requests = read_requests(&log);
+    assert_eq!(count_method(&requests, "thread/start"), 1);
+    assert_eq!(count_method(&requests, "thread/resume"), 1);
+    let prompts: Vec<_> = requests
+        .iter()
+        .filter(|v| v["method"] == "turn/start")
+        .map(|v| v["params"]["input"][0]["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(prompts, ["first", "die mid turn", "after restart"]);
+    let _ = std::fs::remove_file(fake_codex);
+    let _ = std::fs::remove_file(log);
+}
+
 fn fake_codex_app_server_script(log_path: &Path) -> String {
     let mut script = String::new();
     script.push_str("#!/bin/sh\n");
@@ -2783,7 +3450,7 @@ while IFS= read -r line; do
       id=$(request_id "$line")
       printf '{"id":%s,"result":{"thread":{"id":"thread-1"}}}\n' "$id"
       ;;
-    *'"method":"thread/resume"'*)
+    *'"method":"thread/resume"'*|*'"method":"thread/fork"'*)
       id=$(request_id "$line")
       printf '{"id":%s,"result":{"thread":{"id":"thread-1"}}}\n' "$id"
       ;;
@@ -2886,4 +3553,96 @@ fn shell_quote(path: &Path) -> String {
 
 fn shell_quote_str(raw: &str) -> String {
     format!("'{}'", raw.replace('\'', "'\\''"))
+}
+
+#[test]
+fn fake_codex_blocks_mode_filters_child_and_stale_notifications_across_queued_turns() {
+    // Codex 0.160.1 emits child-agent output on the parent's app-server pipe.
+    // Replay those shapes before the RPC response, during the turn, and after
+    // its completion so they cannot answer or complete a later execution.
+    let fake_codex = temp_path("fake-child-codex.sh");
+    let log = temp_path("fake-child-codex-requests.jsonl");
+    let replay = include_str!("fixtures/codex/child_notifications.jsonl")
+        .lines()
+        .map(|line| format!("printf '%s\\n' '{line}'"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let parent_collab = json!({"method": "item/completed", "params": {
+        "threadId": "thread-1", "turnId": "turn-1", "completedAtMs": 2,
+        "item": {
+            "type": "collabAgentToolCall", "id": "spawn-child", "tool": "spawnAgent",
+            "status": "completed", "senderThreadId": "thread-1", "receiverThreadIds": ["child"],
+            "prompt": "review", "model": null, "reasoningEffort": null, "agentsStates": {},
+        },
+    }});
+    let script = fake_codex_app_server_script(&log)
+        .replace(
+            r#"      printf '{"id":%s,"result":{"turn":{"id":"turn-1"}}}\n' "$id""#,
+            &format!(
+                r#"{replay}
+      printf '{{"id":%s,"result":{{"turn":{{"id":"turn-1"}}}}}}\n' "$id"
+{replay}"#,
+            ),
+        )
+        .replace(
+            "      if [ -n \"${FAKE_CODEX_TURN_DELAY:-}\" ]; then",
+            &format!("{replay}\nprintf '%s\\n' '{parent_collab}'\n      if [ -n \"${{FAKE_CODEX_TURN_DELAY:-}}\" ]; then"),
+        )
+        .replace(
+            "      fi\n      ;;",
+            &format!("      fi\n{replay}\n      ;;"),
+        );
+    write_executable(&fake_codex, script);
+    let mut bridge = BridgeProcess::spawn_harness_blocks(
+        Harness::Codex,
+        None,
+        Some(("CODEX_BIN", fake_codex.to_str().unwrap())),
+    );
+    for prompt in ["first queued turn", "second queued turn"] {
+        bridge.send(json!({
+            "type": "user", "thread_key": "slack:C123:123.456",
+            "trace_metadata": {"source": "slackbotv2", "action": "execute"},
+            "message": {"role": "user", "content": [{"type": "text", "text": prompt}]},
+        }));
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    for _ in 0..2 {
+        let turn = bridge.read_blocks_turn(deadline);
+        assert_completed_turn(&turn);
+        assert_codex_v2_turn(&turn);
+        assert_eq!(turn.text_from_deltas, "codex blocks");
+        assert_eq!(turn.completed_agent_items.len(), 1);
+    }
+    let lines = bridge.finish_successfully();
+    let events = lines
+        .iter()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event["method"] == "turn/completed")
+            .count(),
+        2
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event["params"]["item"]["id"] == "spawn-child")
+            .count(),
+        2
+    );
+    for event in events {
+        if let Some(thread) = event.pointer("/params/threadId") {
+            assert_eq!(thread, "thread-1");
+        }
+        if let Some(turn) = event
+            .pointer("/params/turnId")
+            .or_else(|| event.pointer("/params/turn/id"))
+        {
+            assert_eq!(turn, "turn-1");
+        }
+    }
+    std::fs::remove_file(fake_codex).unwrap();
+    std::fs::remove_file(log).unwrap();
 }

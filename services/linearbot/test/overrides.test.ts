@@ -31,9 +31,9 @@ describe("extractMessageOverrides", () => {
     expect(extractMessageOverrides("--codex review this").harnessType).toBe(
       "codex",
     );
-    expect(extractMessageOverrides("--nanocodex review this").harnessType).toBe(
-      "nanocodex",
-    );
+    expect(
+      extractMessageOverrides("--nanocodex review this").harnessType,
+    ).toBeUndefined();
   });
 
   test("parses harness flag anywhere in the message", () => {
@@ -72,13 +72,13 @@ describe("extractMessageOverrides", () => {
       model: "claude-opus-5-5",
     });
     expect(extractMessageOverrides("--sonnet fix it").model).toBe(
-      "claude-sonnet-5",
+      "claude-sonnet-5-5",
     );
     expect(extractMessageOverrides("--haiku fix it").model).toBe(
-      "claude-haiku-4-5",
+      "claude-haiku-5-5",
     );
     expect(extractMessageOverrides("--fable fix it").model).toBe(
-      "claude-fable-5",
+      "claude-fable-5-2",
     );
   });
 
@@ -129,10 +129,10 @@ describe("extractMessageOverrides", () => {
       model: "claude-opus-5-5",
     });
     expect(extractMessageOverrides("--model Sonnet go").model).toBe(
-      "claude-sonnet-5",
+      "claude-sonnet-5-5",
     );
     expect(extractMessageOverrides("--model fable go").model).toBe(
-      "claude-fable-5",
+      "claude-fable-5-2",
     );
   });
 
@@ -142,14 +142,14 @@ describe("extractMessageOverrides", () => {
     ).toEqual({
       cleanedText: "what model are you",
       harnessType: "claudecode",
-      model: "claude-fable-5",
+      model: "claude-fable-5-2",
     });
     expect(
       extractMessageOverrides("@Centaur AI --claude --model=fable\r\nwhat model are you"),
     ).toEqual({
       cleanedText: "@Centaur AI what model are you",
       harnessType: "claudecode",
-      model: "claude-fable-5",
+      model: "claude-fable-5-2",
     });
   });
 
@@ -159,7 +159,7 @@ describe("extractMessageOverrides", () => {
     ).toEqual({
       cleanedText: "what model are you",
       harnessType: "claudecode",
-      model: "claude-fable-5",
+      model: "claude-fable-5-2",
     });
   });
 

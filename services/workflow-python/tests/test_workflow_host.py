@@ -9,8 +9,11 @@ import select
 import subprocess
 import sys
 import tempfile
+import threading
 import types
 import unittest
+import urllib.error
+import urllib.request
 from collections.abc import Iterator
 from pathlib import Path
 from unittest.mock import patch
@@ -88,6 +91,8 @@ class RequestRpc(FakeRpc):
             }
         if message_type == "ctx.post_to_slack":
             return {"channel": payload["channel"], "ts": "1710000000.000100"}
+        if message_type == "ctx.update_slack":
+            return {"ok": True, "channel": payload["message"]["channel"], "ts": payload["message"]["ts"]}
         if message_type == "ctx.sleep":
             return {"slept": True}
         if message_type == "ctx.event.wait":
@@ -470,6 +475,56 @@ class WorkflowHostTests(unittest.TestCase):
             ],
         )
 
+    def test_slack_methods_forward_optional_bot_id(self) -> None:
+        host = load_workflow_host()
+        rpc = RequestRpc()
+        ctx = host.WorkflowContext(
+            rpc,
+            run_id="run-123",
+            task_id="task-456",
+            workflow_name="sample",
+        )
+
+        asyncio.run(ctx.post_to_slack("C12345678", "hello", bot_id="deploy-bot"))
+        asyncio.run(
+            ctx.update_slack("C12345678", "1710000000.000100", "updated", bot_id="bot_abc")
+        )
+        asyncio.run(
+            ctx.slack_buttons(
+                "approve",
+                channel="C12345678",
+                text="Ship?",
+                workflow="deploy",
+                buttons={"yes": "Yes"},
+                bot_id="deploy-bot",
+            )
+        )
+
+        self.assertEqual(
+            rpc.requests[0],
+            {
+                "type": "ctx.post_to_slack",
+                "channel": "C12345678",
+                "text": "hello",
+                "args": {"bot_id": "deploy-bot"},
+            },
+        )
+        self.assertEqual(
+            rpc.requests[1],
+            {
+                "type": "ctx.update_slack",
+                "bot_id": "bot_abc",
+                "message": {
+                    "channel": "C12345678",
+                    "ts": "1710000000.000100",
+                    "text": "updated",
+                },
+            },
+        )
+        post_buttons = [req for req in rpc.requests[2:] if req["type"] == "ctx.post_to_slack"]
+        self.assertEqual(len(post_buttons), 1)
+        self.assertEqual(post_buttons[0]["args"]["bot_id"], "deploy-bot")
+
     def test_create_pool_retries_transient_connection_failure(self) -> None:
         host = load_workflow_host()
         calls = []
@@ -652,6 +707,31 @@ class WorkflowHostTests(unittest.TestCase):
         registered.principal = " prn_01k2m3n4p5 "
         self.assertEqual(host.normalize_principal(registered), "prn_01k2m3n4p5")
 
+    def test_load_workflow_file_reads_workflow_starters(self) -> None:
+        host = load_workflow_host()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "starters_workflow.py"
+            path.write_text(
+                "WORKFLOW_NAME = 'starters_workflow'\n"
+                "WORKFLOW_STARTERS = {' console ', 'admin'}\n"
+                "def handler(inp, ctx):\n"
+                "    return None\n"
+            )
+            registered = host.load_workflow_file(path)
+
+        assert registered is not None
+        self.assertEqual(host.normalize_starters(registered), ["admin", "console"])
+
+        registered.starters = None
+        self.assertIsNone(host.normalize_starters(registered))
+
+        registered.starters = "console"
+        self.assertEqual(host.normalize_starters(registered), ["console"])
+
+        # A declared but malformed value fails closed.
+        registered.starters = True
+        self.assertEqual(host.normalize_starters(registered), [])
+
     def test_workflow_name_from_source_reads_string_constant(self) -> None:
         host = load_workflow_host()
         with tempfile.TemporaryDirectory() as tmp:
@@ -747,10 +827,7 @@ class WorkflowHostTests(unittest.TestCase):
 
     def test_slack_buttons_post_workflow_target_and_replay_message(self) -> None:
         source = '''
-from api import app
 from api.workflow_engine import Button
-# Exercise tool calls through the test RPC, independent of installed CLI shims.
-app.resolve_tool_shim = lambda: None
 WORKFLOW_NAME = "buttons"
 async def handler(inp, ctx):
     return await ctx.slack_buttons(
@@ -763,14 +840,13 @@ async def handler(inp, ctx):
 '''
         message = {"ok": True, "channel": "C1", "ts": "1.0"}
         group_ids = []
-        for channel, replay in [("C1", False), ("general", True), ("general", False)]:
+        for channel, replay in [("C1", False), ("C1", True), ("C1", False)]:
             with self.subTest(channel=channel, replay=replay), self.workflow_host(source) as proc:
                 self.send_host_message(proc, {
                     "type": "workflow.start", "workflow_name": "buttons",
                     "task_id": "task-1", "run_id": "run-1", "input": {"channel": channel},
                 })
                 posts = 0
-                lookups = 0
                 while True:
                     request = self.read_host_message(proc)
                     kind = request["type"]
@@ -780,12 +856,6 @@ async def handler(inp, ctx):
                     if kind == "ctx.step.get":
                         self.assertEqual(request["step"], "review.post")
                         value = {"done": replay, "value": message if replay else None, "checkpoint_name": "review.post"}
-                    elif kind == "ctx.call_tool":
-                        lookups += 1
-                        self.assertEqual(request["tool"], "slack")
-                        self.assertEqual(request["method"], "resolve_channel")
-                        self.assertEqual(request["args"], {"channel": channel})
-                        value = "C1"
                     elif kind == "ctx.post_to_slack":
                         posts += 1
                         self.assertEqual(request["channel"], "C1")
@@ -812,7 +882,6 @@ async def handler(inp, ctx):
                         self.fail(f"unexpected host output: {request}")
                     self.send_host_message(proc, {"type": "ctx.response", "request_id": request["request_id"], "ok": True, "value": value})
                 self.assertEqual(posts, int(not replay))
-                self.assertEqual(lookups, int(not replay and channel == "general"))
                 proc.wait(timeout=2)
                 self.assertEqual(proc.returncode, 0)
         self.assertEqual(group_ids[0], group_ids[1])
@@ -823,12 +892,12 @@ from api.workflow_engine import Button
 WORKFLOW_NAME = "buttons"
 async def handler(inp, ctx):
     return await ctx.slack_buttons(
-        "review", channel="C1", workflow="review_release",
+        "review", channel=inp.get("channel", "C1"), workflow="review_release",
         text=inp.get("text", "Proceed?"), input=inp.get("data", {}),
         buttons={"approve": Button("Approve", style=inp["style"])} if "style" in inp else inp.get("buttons", {"approve": "Approve"}),
     )
 """
-        for inp in [{"buttons": {}}, {"text": "x" * 3001}, {"data": {"large": "x" * 2000}},
+        for inp in [{"buttons": {}}, {"channel": "general"}, {"channel": "#general"}, {"text": "x" * 3001}, {"data": {"large": "x" * 2000}},
                     {"buttons": {"bad:action": "Bad"}}, {"buttons": {"approve": "x" * 76}},
                     {"style": "blue"}, {"style": "default"}, {"style": ""}]:
             with self.subTest(input=inp), self.workflow_host(source) as proc:
@@ -1262,6 +1331,201 @@ async def handler(inp, ctx):
             self.assertEqual(proc.returncode, 0)
             assert proc.stderr is not None
             self.assertEqual(proc.stderr.read(), "")
+
+
+def http_json(method: str, url: str, body: dict | None = None) -> tuple[int, dict]:
+    data = None if body is None else json.dumps(body).encode()
+    request = urllib.request.Request(url, data=data, method=method)
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return response.status, json.loads(response.read())
+    except urllib.error.HTTPError as error:
+        return error.code, json.loads(error.read())
+
+
+def discover(base: str, workflow_dir: str, **env: str) -> tuple[int, dict]:
+    return http_json("POST", f"{base}/discover", {"workflow_dirs": workflow_dir, "env": env})
+
+
+class DiscoveryServerTests(unittest.TestCase):
+    @contextlib.contextmanager
+    def discovery_server(self, timeout_seconds: float = 30) -> Iterator[str]:
+        host = load_workflow_host()
+        handler = type(
+            "TestDiscoveryHandler",
+            (host.DiscoveryRequestHandler,),
+            {"timeout_seconds": timeout_seconds, "discovery_lock": threading.Lock()},
+        )
+        server = host.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_address[1]}"
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=10)
+
+    def test_each_discovery_imports_the_current_workflow_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "first.py").write_text(
+                'WORKFLOW_NAME = "first"\n\nasync def handler(inp, ctx):\n    return inp\n'
+            )
+            with self.discovery_server() as base:
+                status, body = discover(base, tmp)
+                self.assertEqual(status, 200)
+                self.assertEqual([w["workflow_name"] for w in body["workflows"]], ["first"])
+
+                (Path(tmp) / "second.py").write_text(
+                    'WORKFLOW_NAME = "second"\n'
+                    'SCHEDULE = {"schedule_id": "second", "interval_seconds": 60}\n\n'
+                    "async def handler(inp, ctx):\n    return inp\n"
+                )
+                status, body = discover(base, tmp)
+                self.assertEqual(status, 200)
+                workflows = {w["workflow_name"]: w for w in body["workflows"]}
+                self.assertEqual(sorted(workflows), ["first", "second"])
+                self.assertEqual(workflows["second"]["schedule"]["interval_seconds"], 60)
+
+    def test_a_failed_discovery_is_an_error_response(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            for filename in ("one.py", "two.py"):
+                (Path(tmp) / filename).write_text(
+                    'WORKFLOW_NAME = "same"\n\nasync def handler(inp, ctx):\n    return inp\n'
+                )
+            with self.discovery_server() as base:
+                status, body = discover(base, tmp)
+                self.assertEqual(status, 500)
+                self.assertIn("duplicate workflow name", body["error"])
+
+                (Path(tmp) / "two.py").unlink()
+                status, body = discover(base, tmp)
+                self.assertEqual(status, 200)
+                self.assertEqual([w["workflow_name"] for w in body["workflows"]], ["same"])
+
+    def test_output_from_workflow_code_does_not_affect_discovery(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "noisy.py").write_text(
+                'print("loading noisy")\nWORKFLOW_NAME = "noisy"\n\n'
+                "async def handler(inp, ctx):\n    return inp\n"
+            )
+            with self.discovery_server() as base:
+                status, body = discover(base, tmp)
+                self.assertEqual(status, 200)
+                self.assertEqual([w["workflow_name"] for w in body["workflows"]], ["noisy"])
+
+    def test_edits_to_imported_helper_modules_are_picked_up(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            workflows = Path(root) / "workflows"
+            (workflows / "helpers").mkdir(parents=True)
+            (workflows / "__init__.py").write_text("")
+            (workflows / "helpers" / "__init__.py").write_text("")
+            helper = workflows / "helpers" / "schedule.py"
+            helper.write_text("INTERVAL = 60\n")
+            (workflows / "report.py").write_text(
+                "from workflows.helpers.schedule import INTERVAL\n\n"
+                'WORKFLOW_NAME = "report"\n'
+                'SCHEDULE = {"schedule_id": "report", "interval_seconds": INTERVAL}\n\n'
+                "async def handler(inp, ctx):\n    return inp\n"
+            )
+            with self.discovery_server() as base:
+                status, body = discover(base, str(workflows))
+                self.assertEqual(status, 200)
+                self.assertEqual(body["workflows"][0]["schedule"]["interval_seconds"], 60)
+
+                helper.write_text("INTERVAL = 120\n")
+                status, body = discover(base, str(workflows))
+                self.assertEqual(status, 200)
+                self.assertEqual(body["workflows"][0]["schedule"]["interval_seconds"], 120)
+
+    def test_module_level_config_reads_the_request_env(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "weekly.py").write_text(
+                "import os\n\n"
+                'WORKFLOW_NAME = "weekly"\n'
+                'SCHEDULE = {"schedule_id": "weekly", "cron": "0 8 * * MON",\n'
+                '            "enabled": os.environ.get("ENABLE_WEEKLY_WORKFLOW", "true") == "true"}\n\n'
+                "async def handler(inp, ctx):\n    return inp\n"
+            )
+            with self.discovery_server() as base:
+                status, body = discover(base, tmp, ENABLE_WEEKLY_WORKFLOW="false")
+                self.assertEqual(status, 200)
+                self.assertFalse(body["workflows"][0]["schedule"]["enabled"])
+                # The env applies to one pass only.
+                status, body = discover(base, tmp)
+                self.assertTrue(body["workflows"][0]["schedule"]["enabled"])
+                self.assertNotIn("ENABLE_WEEKLY_WORKFLOW", os.environ)
+
+    def test_an_exiting_module_fails_the_pass_without_stopping_the_server(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "exits.py").write_text(
+                'import sys\nWORKFLOW_NAME = "exits"\nsys.exit(3)\n'
+            )
+            with self.discovery_server() as base:
+                status, body = discover(base, tmp)
+                self.assertEqual(status, 500)
+                self.assertIn("SystemExit", body["traceback"])
+                self.assertEqual(http_json("GET", f"{base}/healthz")[0], 200)
+
+                (Path(tmp) / "exits.py").unlink()
+                self.assertEqual(discover(base, tmp), (200, {"workflows": []}))
+
+    def test_a_hung_import_times_out_while_health_stays_up(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "hangs.py").write_text(
+                'import time\nWORKFLOW_NAME = "hangs"\ntime.sleep(60)\n'
+            )
+            with self.discovery_server(timeout_seconds=1) as base:
+                results: list[tuple[int, dict]] = []
+                request = threading.Thread(target=lambda: results.append(discover(base, tmp)))
+                request.start()
+                self.assertEqual(http_json("GET", f"{base}/healthz")[0], 200)
+                request.join(timeout=10)
+                self.assertEqual(results[0][0], 504)
+
+    def test_passes_do_not_share_env_and_see_workflow_dirs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "envy.py").write_text(
+                "import os\n"
+                'SEEN = os.environ.get("LEAKED", "unset")\n'
+                'os.environ["LEAKED"] = "set-by-module"\n'
+                'WORKFLOW_NAME = "envy"\n'
+                'SCHEDULE = {"schedule_id": "envy", "interval_seconds": 60,\n'
+                '            "input": {"seen": SEEN, "dirs": os.environ.get("WORKFLOW_DIRS")}}\n\n'
+                "async def handler(inp, ctx):\n    return inp\n"
+            )
+            with self.discovery_server() as base:
+                for _ in range(2):
+                    status, body = discover(base, tmp)
+                    self.assertEqual(status, 200)
+                    self.assertEqual(
+                        body["workflows"][0]["schedule"]["input"], {"seen": "unset", "dirs": tmp}
+                    )
+                self.assertNotIn("LEAKED", os.environ)
+
+    def test_disabled_workflows_are_not_imported(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "kept.py").write_text(
+                'WORKFLOW_NAME = "kept"\n\nasync def handler(inp, ctx):\n    return inp\n'
+            )
+            (Path(tmp) / "disabled.py").write_text('WORKFLOW_NAME = "disabled"\nraise SystemExit(1)\n')
+            with self.discovery_server() as base:
+                status, body = discover(
+                    base, tmp, WORKFLOW_ENABLE_MODE="allowlist", WORKFLOW_ALLOWED_NAMES="kept"
+                )
+                self.assertEqual(status, 200)
+                self.assertEqual([w["workflow_name"] for w in body["workflows"]], ["kept"])
+
+    def test_unknown_paths_are_not_found(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.discovery_server() as base:
+                self.assertEqual(http_json("GET", f"{base}/discover")[0], 404)
+                self.assertEqual(http_json("POST", f"{base}/run")[0], 404)
+                self.assertEqual(http_json("POST", f"{base}/discover", {"dirs": tmp})[0], 400)
+                self.assertEqual(
+                    http_json("POST", f"{base}/discover", {"workflow_dirs": tmp, "env": {"X": 1}})[0],
+                    400,
+                )
 
 
 if __name__ == "__main__":

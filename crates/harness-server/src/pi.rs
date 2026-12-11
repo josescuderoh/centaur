@@ -15,9 +15,9 @@
 use std::env;
 use std::process::Command as ProcessCommand;
 
-use codex_app_server_protocol::UserInput;
 use serde_json::{Value, json};
 
+use crate::protocol::UserInput;
 use crate::{
     HarnessKind, HarnessServer, NormalizedContent, NormalizedEvent, NormalizedTokenUsage,
     NormalizedToolResult, Result, ThreadState, user_input_to_anthropic_content,
@@ -27,17 +27,43 @@ use crate::{
 const TOOLS: &str = "read,bash,edit,write,codemode";
 /// Thinking level for turns without a per-turn override.
 const DEFAULT_THINKING_LEVEL: &str = "medium";
-/// Models Centaur supports on Pi, matching the Claude and GPT models the chat
-/// ingresses offer. Each needs its provider's `api_key` credential.
+/// Models Centaur supports on Pi: the Claude and GPT models the chat ingresses
+/// offer, plus Gemini models. Each needs its provider's `api_key` credential.
+/// Gemini models missing from Pi's bundled catalog are declared in the
+/// sandbox's `~/.pi/agent/models.json` (see `services/sandbox/entrypoint.sh`).
 const MODELS: &[(&str, &str)] = &[
     ("anthropic", "claude-fable-5"),
+    ("anthropic", "claude-fable-5-1"),
+    ("anthropic", "claude-fable-5-2"),
     ("anthropic", "claude-haiku-4-5"),
+    ("anthropic", "claude-haiku-5-5"),
     ("anthropic", "claude-opus-4-7"),
     ("anthropic", "claude-opus-4-8"),
     ("anthropic", "claude-opus-5"),
     ("anthropic", "claude-opus-5-5"),
     ("anthropic", "claude-sonnet-4-6"),
     ("anthropic", "claude-sonnet-5"),
+    ("anthropic", "claude-sonnet-5-5"),
+    ("google", "gemini-2.5-flash"),
+    ("google", "gemini-2.5-flash-lite"),
+    ("google", "gemini-2.5-pro"),
+    ("google", "gemini-3-flash-preview"),
+    ("google", "gemini-3.1-flash-lite"),
+    ("google", "gemini-3.1-flash-lite-preview"),
+    ("google", "gemini-3.1-pro-preview"),
+    ("google", "gemini-3.1-pro-preview-customtools"),
+    ("google", "gemini-3.5-flash"),
+    ("google", "gemini-3.5-flash-lite"),
+    ("google", "gemini-3.6-flash"),
+    ("google", "gemini-3.7-flash"),
+    ("google", "gemini-3.8-flash"),
+    ("google", "gemini-4-argon"),
+    ("google", "gemini-4-carbon"),
+    ("google", "gemini-4-hydrogen"),
+    ("google", "gemini-4-neon"),
+    ("google", "gemini-flash-latest"),
+    ("google", "gemini-flash-lite-latest"),
+    ("google", "gemini-pro-latest"),
     ("openai", "gpt-5.4"),
     ("openai", "gpt-5.4-mini"),
     ("openai", "gpt-5.4-nano"),
@@ -50,6 +76,10 @@ const MODELS: &[(&str, &str)] = &[
     ("openai", "gpt-6-astra"),
     ("openai", "gpt-6-luna"),
     ("openai", "gpt-6-sol"),
+    ("openai", "gpt-6.1-sol"),
+    ("openai", "gpt-6.1-terra"),
+    ("openai", "gpt-6.2-astra"),
+    ("openai", "gpt-6.2-sol"),
 ];
 const THINKING_LEVELS: &[&str] = &["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
@@ -119,18 +149,8 @@ impl PiEventNormalizer {
     }
 
     fn assistant_message(&mut self, message: &Value) -> Vec<NormalizedEvent> {
-        let usage = &message["usage"];
-        let count = |key: &str| usage[key].as_i64();
         let mut out = vec![NormalizedEvent::TokenUsage {
-            usage: NormalizedTokenUsage {
-                model: message["model"].as_str().map(str::to_string),
-                input_tokens: count("input"),
-                output_tokens: count("output"),
-                cache_creation_input_tokens: count("cacheWrite"),
-                cache_read_input_tokens: count("cacheRead"),
-                reasoning_output_tokens: count("reasoning"),
-                total_tokens: count("totalTokens"),
-            },
+            usage: token_usage(message),
         }];
 
         let stop_reason = message["stopReason"].as_str().unwrap_or_default();
@@ -197,7 +217,21 @@ impl PiEventNormalizer {
     }
 }
 
-fn tool_result(event: &Value) -> NormalizedToolResult {
+pub(crate) fn token_usage(message: &Value) -> NormalizedTokenUsage {
+    let usage = &message["usage"];
+    let count = |key: &str| usage[key].as_i64();
+    NormalizedTokenUsage {
+        model: message["model"].as_str().map(str::to_string),
+        input_tokens: count("input"),
+        output_tokens: count("output"),
+        cache_creation_input_tokens: count("cacheWrite"),
+        cache_read_input_tokens: count("cacheRead"),
+        reasoning_output_tokens: count("reasoning"),
+        total_tokens: count("totalTokens"),
+    }
+}
+
+pub(crate) fn tool_result(event: &Value) -> NormalizedToolResult {
     let result = &event["result"];
     let content = result["content"]
         .as_array()
@@ -219,7 +253,7 @@ fn tool_result(event: &Value) -> NormalizedToolResult {
 /// The Pi session for this thread: stable across respawns, unlike
 /// `--continue`, which would pick up whichever session in the workspace ran
 /// last. Pi session ids allow letters, digits, `.`, `_`, and `-`.
-fn session_id(state: &ThreadState) -> String {
+pub(crate) fn session_id(state: &ThreadState) -> String {
     let key = state.thread_key.as_deref().unwrap_or(&state.id);
     let sanitized: String = key
         .chars()
@@ -250,18 +284,27 @@ fn check_model(model: &str) -> std::result::Result<(), String> {
     ))
 }
 
-fn command_line(command: Value) -> Result<Vec<u8>> {
+pub(crate) fn command_line(command: Value) -> Result<Vec<u8>> {
     let mut bytes = serde_json::to_vec(&command)?;
     bytes.push(b'\n');
     Ok(bytes)
 }
 
-fn message_text(input: &[UserInput]) -> String {
+pub(crate) fn message_text(input: &[UserInput]) -> String {
     user_input_to_anthropic_content(input)
         .iter()
         .filter_map(|block| block["text"].as_str())
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+pub(crate) fn thinking_level(requested: &str) -> Option<&'static str> {
+    let level = requested.trim().to_ascii_lowercase();
+    let level = if level == "none" { "off" } else { &level };
+    THINKING_LEVELS
+        .iter()
+        .copied()
+        .find(|candidate| *candidate == level)
 }
 
 impl HarnessServer for PiHarness {
@@ -314,17 +357,23 @@ impl HarnessServer for PiHarness {
         command_line(json!({"type": "prompt", "message": message_text(input)}))
     }
 
-    fn stdin_for_steer(&self, input: &[UserInput]) -> Result<Vec<u8>> {
+    /// The steer is queued natively and answered before `agent_settled`,
+    /// which ends the turn.
+    fn steers_mid_turn(&self) -> bool {
+        true
+    }
+
+    fn stdin_for_steer(
+        &self,
+        _normalizer: &mut Self::EventNormalizer,
+        input: &[UserInput],
+    ) -> Result<Vec<u8>> {
         command_line(json!({"type": "steer", "message": message_text(input)}))
     }
 
     fn reasoning_effort(&self, requested: &str) -> Option<String> {
-        let level = match requested.trim().to_ascii_lowercase().as_str() {
-            "none" => "off".to_string(),
-            level => level.to_string(),
-        };
-        if THINKING_LEVELS.contains(&level.as_str()) {
-            return Some(level);
+        if let Some(level) = thinking_level(requested) {
+            return Some(level.to_string());
         }
         eprintln!("ignoring unsupported Pi thinking level {requested:?}");
         None
@@ -361,8 +410,21 @@ mod tests {
     fn only_supported_models_are_accepted() {
         for model in [
             "anthropic/claude-sonnet-5",
+            "anthropic/claude-fable-5-1",
+            "anthropic/claude-fable-5-2",
+            "anthropic/claude-sonnet-5-5",
+            "claude-haiku-5-5",
             "claude-sonnet-5",
             "openai/gpt-5.5",
+            "openai/gpt-6.1-sol",
+            "openai/gpt-6.2-sol",
+            "gpt-6.2-astra",
+            "gpt-6.1-terra",
+            "google/gemini-4-neon",
+            "gemini-4-neon",
+            "google/gemini-4-carbon",
+            "google/gemini-3.1-pro-preview",
+            "gemini-pro-latest",
         ] {
             assert_eq!(check_model(model), Ok(()), "{model}");
         }
@@ -371,6 +433,10 @@ mod tests {
             "openai/claude-sonnet-5",
             "openai/o3",
             "openai/gpt-5.5:high",
+            "openai/gemini-4-neon",
+            "google/gemini-4",
+            "google/gemini-2.5-flash-image",
+            "google/gemini-embedding-001",
         ] {
             assert!(check_model(model).is_err(), "{model}");
         }

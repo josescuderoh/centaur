@@ -15,6 +15,7 @@ describe('deployment harness allowlist', () => {
   test('validates configured harnesses and preserves unrestricted deployments', () => {
     expect(parseEnabledHarnesses(undefined)).toBeUndefined()
     expect(isHarnessEnabled('amp')).toBe(true)
+    expect(isHarnessEnabled('nanocodex')).toBe(false)
     expect(parseEnabledHarnesses('codex, CLAUDECODE, codex')).toEqual(['codex', 'claudecode'])
     expect(isHarnessEnabled('amp', ['codex', 'claudecode'])).toBe(false)
     expect(isHarnessEnabled('codex', ['codex', 'claudecode'])).toBe(true)
@@ -44,9 +45,10 @@ describe('extractMessageOverrides', () => {
     expect(extractMessageOverrides('--claude-code review this').harnessType).toBe('claudecode')
     expect(extractMessageOverrides('--amp review this').harnessType).toBe('amp')
     expect(extractMessageOverrides('--codex review this').harnessType).toBe('codex')
-    expect(extractMessageOverrides('--nanocodex review this').harnessType).toBe('nanocodex')
+    expect(extractMessageOverrides('--nanocode review this').harnessType).toBe('nanocode')
     expect(extractMessageOverrides('--hermes review this').harnessType).toBe('hermes')
     expect(extractMessageOverrides('--pi review this').harnessType).toBe('pi')
+    expect(extractMessageOverrides('--omp review this').harnessType).toBe('omp')
   })
 
   test('parses harness flag anywhere in the message', () => {
@@ -84,9 +86,9 @@ describe('extractMessageOverrides', () => {
       model: 'claude-opus-5-5',
       reasoning: undefined
     })
-    expect(extractMessageOverrides('--sonnet fix it').model).toBe('claude-sonnet-5')
-    expect(extractMessageOverrides('--haiku fix it').model).toBe('claude-haiku-4-5')
-    expect(extractMessageOverrides('--fable fix it').model).toBe('claude-fable-5')
+    expect(extractMessageOverrides('--sonnet fix it').model).toBe('claude-sonnet-5-5')
+    expect(extractMessageOverrides('--haiku fix it').model).toBe('claude-haiku-5-5')
+    expect(extractMessageOverrides('--fable fix it').model).toBe('claude-fable-5-2')
   })
 
   test('--meta selects the Meta provider and codex harness', () => {
@@ -134,15 +136,15 @@ describe('extractMessageOverrides', () => {
       harnessType: 'claudecode',
       model: 'claude-opus-5-5'
     })
-    expect(extractMessageOverrides('--model Sonnet go').model).toBe('claude-sonnet-5')
-    expect(extractMessageOverrides('--model fable go').model).toBe('claude-fable-5')
+    expect(extractMessageOverrides('--model Sonnet go').model).toBe('claude-sonnet-5-5')
+    expect(extractMessageOverrides('--model fable go').model).toBe('claude-fable-5-2')
   })
 
   test('--model accepts a newline immediately after the value', () => {
     expect(extractMessageOverrides('--claude --model=fable\nwhat model are you')).toEqual({
       cleanedText: 'what model are you',
       harnessType: 'claudecode',
-      model: 'claude-fable-5',
+      model: 'claude-fable-5-2',
       reasoning: undefined
     })
     expect(
@@ -150,7 +152,7 @@ describe('extractMessageOverrides', () => {
     ).toEqual({
       cleanedText: '@Centaur AI what model are you',
       harnessType: 'claudecode',
-      model: 'claude-fable-5',
+      model: 'claude-fable-5-2',
       reasoning: undefined
     })
   })
@@ -159,7 +161,7 @@ describe('extractMessageOverrides', () => {
     expect(extractMessageOverrides('--claude --model=fable<br>what model are you')).toEqual({
       cleanedText: 'what model are you',
       harnessType: 'claudecode',
-      model: 'claude-fable-5',
+      model: 'claude-fable-5-2',
       reasoning: undefined
     })
   })
@@ -379,7 +381,7 @@ describe('normalizeHarnessOverrides', () => {
 })
 
 describe('validateStrategyOverrides', () => {
-  for (const model of ['gpt-6.1-sol', 'gpt-6-sol', 'gpt-6-luna']) {
+  for (const model of ['gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6-sol', 'gpt-6-luna']) {
     test(`accepts ${model} and routes it to Codex`, () => {
       expect(validateStrategyOverrides({ model, reasoning: 'max' })).toEqual({
         harnessType: 'codex',
@@ -478,6 +480,14 @@ describe('validateStrategyOverrides', () => {
       provider: undefined,
       reasoning: undefined
     })
+    for (const model of ['claude-fable-5-1', 'claude-fable-5-2', 'claude-sonnet-5-5', 'claude-haiku-5-5']) {
+      expect(validateStrategyOverrides({ model })).toEqual({
+        harnessType: 'claudecode',
+        model,
+        provider: undefined,
+        reasoning: undefined
+      })
+    }
   })
 
   test('rejects aliases and arbitrary model ids from the strategy path', () => {
@@ -517,18 +527,42 @@ describe('validateStrategyOverrides', () => {
       provider: undefined,
       reasoning: 'max'
     })
-    expect(validateStrategyOverrides({ harness: 'nanocodex', reasoning: 'high' })).toEqual({
-      harnessType: 'nanocodex',
+    expect(validateStrategyOverrides({ harness: 'nanocodex', reasoning: 'high' })).toEqual({})
+    expect(validateStrategyOverrides({ harness: 'codex', reasoning: 'high' })).toEqual({
+      harnessType: 'codex',
       model: undefined,
       provider: undefined,
       reasoning: 'high'
     })
-    expect(validateStrategyOverrides({ harness: 'pi', reasoning: 'none' })).toEqual({
-      harnessType: 'pi',
+    expect(validateStrategyOverrides({ harness: 'nanocode', reasoning: 'high' })).toEqual({
+      harnessType: 'nanocode',
       model: undefined,
       provider: undefined,
-      reasoning: 'none'
+      reasoning: 'high'
     })
+    for (const harness of ['nanocode', 'pi']) {
+      expect(validateStrategyOverrides({ harness, model: 'claude-opus-5-5' })).toEqual({
+        harnessType: harness,
+        model: 'claude-opus-5-5',
+        provider: undefined,
+        reasoning: undefined
+      })
+      expect(validateStrategyOverrides({ harness, model: 'gpt-5.5' })).toEqual({
+        harnessType: harness,
+        model: 'gpt-5.5',
+        provider: undefined,
+        reasoning: undefined
+      })
+      expect(validateStrategyOverrides({ harness, model: 'fast' })).toEqual({})
+    }
+    for (const harness of ['pi', 'omp']) {
+      expect(validateStrategyOverrides({ harness, reasoning: 'none' })).toEqual({
+        harnessType: harness,
+        model: undefined,
+        provider: undefined,
+        reasoning: 'none'
+      })
+    }
   })
 })
 
@@ -567,7 +601,7 @@ describe('messageOverridesForText strategy invocation', () => {
       cleanedText: 'review this',
       overrides: {
         harnessType: 'claudecode',
-        model: 'claude-fable-5',
+        model: 'claude-fable-5-2',
         personaId: 'invest',
         provider: undefined,
         reasoning: undefined
@@ -681,7 +715,7 @@ describe('messageOverridesForText strategy invocation', () => {
                 status: 503,
                 statusText: 'Service Unavailable'
               })) as unknown as typeof fetch,
-            model: 'gpt-5.4-nano'
+            model: 'gpt-6-luna'
           })
         }),
         'use sol',
@@ -690,7 +724,7 @@ describe('messageOverridesForText strategy invocation', () => {
     ).resolves.toEqual({ overrides: {} })
   })
 
-  test('handles --nanocodex deterministically before the OpenAI strategy', async () => {
+  test('handles --nanocode deterministically before the OpenAI strategy', async () => {
     let requestCount = 0
     const strategy = createOpenAiMessageOverridesStrategy({
       apiKey: 'test-key',
@@ -698,13 +732,36 @@ describe('messageOverridesForText strategy invocation', () => {
         requestCount += 1
         throw new Error('the explicit flag must not call the strategy model')
       }) as unknown as typeof fetch,
-      model: 'gpt-5.4-nano'
+      model: 'gpt-6-luna'
     })
 
-    await expect(strategy({ text: '--nanocodex review this' })).resolves.toEqual({
+    await expect(strategy({ text: '--nanocode review this' })).resolves.toEqual({
       cleanedText: 'review this',
       overrides: {
-        harnessType: 'nanocodex',
+        harnessType: 'nanocode',
+        model: undefined,
+        provider: undefined,
+        reasoning: undefined
+      }
+    })
+    expect(requestCount).toBe(0)
+  })
+
+  test('handles --pi deterministically before the OpenAI strategy', async () => {
+    let requestCount = 0
+    const strategy = createOpenAiMessageOverridesStrategy({
+      apiKey: 'test-key',
+      fetch: (async () => {
+        requestCount += 1
+        throw new Error('the explicit flag must not call the strategy model')
+      }) as unknown as typeof fetch,
+      model: 'gpt-6-luna'
+    })
+
+    await expect(strategy({ text: '--pi review this' })).resolves.toEqual({
+      cleanedText: 'review this',
+      overrides: {
+        harnessType: 'pi',
         model: undefined,
         provider: undefined,
         reasoning: undefined
@@ -714,22 +771,14 @@ describe('messageOverridesForText strategy invocation', () => {
   })
 
   test('only calls the OpenAI strategy for messages with a selector term', async () => {
-    const requestedInputs: unknown[] = []
+    const requestedTexts: unknown[] = []
     const strategy = createOpenAiMessageOverridesStrategy({
       apiKey: 'test-key',
       fetch: (async (_input: RequestInfo | URL, init?: RequestInit) => {
-        requestedInputs.push(JSON.parse(String(init?.body)).input)
-        return Response.json({
-          output: [
-            {
-              content: [
-                { text: JSON.stringify({ harness: null, model: null, provider: null, reasoning: null }) }
-              ]
-            }
-          ]
-        })
+        requestedTexts.push(userText(init))
+        return decisionsResponse({ selection: 0.01 })
       }) as unknown as typeof fetch,
-      model: 'gpt-5.4-nano'
+      model: 'gpt-6-luna'
     })
 
     for (const text of [
@@ -747,7 +796,7 @@ describe('messageOverridesForText strategy invocation', () => {
       await strategy({ text })
     }
 
-    expect(requestedInputs).toEqual([
+    expect(requestedTexts).toEqual([
       'use Opus-4.7 for this',
       'try gpt5',
       'think harder about it',
@@ -761,7 +810,7 @@ describe('messageOverridesForText strategy invocation', () => {
       fetch: (async () => {
         throw new Error('selector unavailable')
       }) as unknown as typeof fetch,
-      model: 'gpt-5.4-nano'
+      model: 'gpt-6-luna'
     })
 
     await expect(
@@ -777,29 +826,17 @@ describe('messageOverridesForText strategy invocation', () => {
   })
 
   test('composes a deterministic persona with natural-language model selection', async () => {
-    let requestBody: Record<string, unknown> | undefined
+    let requestUrl: string | undefined
+    let requestInit: RequestInit | undefined
     const strategy = createOpenAiMessageOverridesStrategy({
       apiKey: 'test-key',
-      fetch: (async (_input: RequestInfo | URL, init?: RequestInit) => {
-        requestBody = JSON.parse(String(init?.body)) as Record<string, unknown>
-        return Response.json({
-          output: [
-            {
-              content: [
-                {
-                  text: JSON.stringify({
-                    harness: 'codex',
-                    model: 'gpt-6.1-sol',
-                    provider: null,
-                    reasoning: null
-                  })
-                }
-              ]
-            }
-          ]
-        })
+      baseUrl: 'https://us.api.openai.example/v1/',
+      fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
+        requestUrl = String(input)
+        requestInit = init
+        return decisionsResponse({ selection: 0.98, model: 'gpt-6.2-sol' })
       }) as unknown as typeof fetch,
-      model: 'gpt-5.4-nano'
+      model: 'gpt-6-luna'
     })
 
     await expect(
@@ -812,63 +849,82 @@ describe('messageOverridesForText strategy invocation', () => {
       cleanedText: 'use sol for this',
       overrides: {
         harnessType: 'codex',
-        model: 'gpt-6.1-sol',
+        model: 'gpt-6.2-sol',
         personaId: 'invest',
         provider: undefined,
         reasoning: undefined
       }
     })
-    expect(requestBody?.input).toBe('use sol for this')
-    expect(requestBody?.instructions).toContain('sol -> gpt-6.1-sol')
-    expect(requestBody?.instructions).toContain('6 sol -> gpt-6-sol')
-    expect(requestBody?.instructions).toContain('luna -> gpt-6-luna')
-    const format = (requestBody?.text as {
-      format: { schema: { properties: { model: { enum: (string | null)[] } } } }
-    }).format
-    expect(format.schema.properties.model.enum).toContain('gpt-6.1-sol')
-    expect(format.schema.properties.model.enum).toContain('gpt-6-sol')
-    expect(format.schema.properties.model.enum).toContain('gpt-6-luna')
-    expect(format.schema.properties.model.enum).toContain('gpt-5.6-sol')
-    expect(format.schema.properties.model.enum).toContain('gpt-5.6-luna')
+    expect(requestUrl).toBe('https://us.api.openai.example/v1/decisions')
+    expect(userText(requestInit)).toBe('use sol for this')
   })
 
-  test('allows the OpenAI strategy to select nanocodex from natural language', async () => {
-    let requestBody: Record<string, unknown> | undefined
+  test('ignores field answers when the message is not a selection request', async () => {
     const strategy = createOpenAiMessageOverridesStrategy({
       apiKey: 'test-key',
-      fetch: (async (_input: RequestInfo | URL, init?: RequestInit) => {
-        requestBody = JSON.parse(String(init?.body)) as Record<string, unknown>
-        return Response.json({
-          output: [
-            {
-              content: [
-                {
-                  text: JSON.stringify({
-                    harness: 'nanocodex',
-                    model: null,
-                    provider: null,
-                    reasoning: null
-                  })
-                }
-              ]
-            }
-          ]
-        })
-      }) as unknown as typeof fetch,
-      model: 'gpt-5.4-nano'
+      fetch: (async () =>
+        decisionsResponse({ selection: 0.2, model: 'claude-opus-4-7' })) as unknown as typeof fetch,
+      model: 'gpt-6-luna'
     })
 
-    await expect(strategy({ text: 'use nanocodex for this' })).resolves.toEqual({
+    await expect(
+      strategy({ text: 'our eval shows opus 4.7 hallucinating more, can you dig in' })
+    ).resolves.toEqual({ overrides: {} })
+  })
+
+  test('maps Decisions answers onto validated overrides', async () => {
+    const strategy = createOpenAiMessageOverridesStrategy({
+      apiKey: 'test-key',
+      fetch: (async () =>
+        decisionsResponse({
+          selection: 0.97,
+          harness: 'pi',
+          provider: 'refusal',
+          reasoning: 'high'
+        })) as unknown as typeof fetch,
+      model: 'gpt-6-luna'
+    })
+
+    await expect(strategy({ text: 'use pi with high effort' })).resolves.toEqual({
       overrides: {
-        harnessType: 'nanocodex',
+        harnessType: 'pi',
         model: undefined,
         provider: undefined,
-        reasoning: undefined
+        reasoning: 'high'
       }
     })
-    expect(JSON.stringify(requestBody)).toContain('nanocodex')
   })
 })
+
+type DecisionsFields = {
+  harness?: string
+  model?: string
+  provider?: string
+  reasoning?: string
+  selection: number
+}
+
+// Builds a /v1/decisions response. A field set to 'refusal' returns a refusal
+// answer; an omitted field returns the unspecified choice.
+function decisionsResponse({ selection, ...fields }: DecisionsFields): Response {
+  return Response.json({
+    answers: [
+      { name: 'selection_request', probability: selection, type: 'predicate' },
+      ...(['harness', 'model', 'provider', 'reasoning'] as const).map(name =>
+        fields[name] === 'refusal'
+          ? { name, type: 'refusal' }
+          : { choice: fields[name] ?? 'unspecified', confidence: 0.9, name, type: 'choice' }
+      )
+    ],
+    model: 'gpt-6-luna'
+  })
+}
+
+function userText(init: RequestInit | undefined): unknown {
+  const body = JSON.parse(String(init?.body)) as { input: { content: unknown; role: string }[] }
+  return body.input.find(item => item.role === 'user')?.content
+}
+
 
 function slackOptions(overrides: Partial<SlackbotV2Options>): SlackbotV2Options {
   return {
@@ -898,7 +954,7 @@ describe('SlackFormatConverter.extractPlainText + extractMessageOverrides', () =
     expect(extractMessageOverrides(text)).toEqual({
       cleanedText: 'examine github.com/paradigmxyz/centaur/pull/921. cross reference that PR.',
       harnessType: 'claudecode',
-      model: 'claude-fable-5',
+      model: 'claude-fable-5-2',
       reasoning: undefined
     })
   })
