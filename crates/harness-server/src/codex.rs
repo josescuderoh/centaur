@@ -414,7 +414,7 @@ fn initialize_codex<W: Write>(
         traceparent,
     )?;
     codex
-        .read_response_or_forward(initialize_id, stdout, None)
+        .read_response_or_forward(initialize_id, stdout, None, None)
         .map(|_| ())
 }
 
@@ -488,11 +488,19 @@ fn run_codex_user_turn<W: Write>(
     // re-running them would duplicate output and repeat side effects.
     let max_retries = engine_retry_max();
     let mut retries = 0u32;
+    let transient_policy = TransientRetryPolicy::from_env();
+    let mut transient_retries = 0u32;
+    let original_input = input;
+    let mut client_turn_id: Option<String> = None;
     loop {
         let turn_request_id = next_request_id(request_id);
         codex.send_request(turn_request_id, "turn/start", params.clone(), traceparent)?;
-        let result =
-            codex.read_response_or_forward(turn_request_id, stdout, Some(&current_thread_id))?;
+        let result = codex.read_response_or_forward(
+            turn_request_id,
+            stdout,
+            Some(&current_thread_id),
+            client_turn_id.as_deref(),
+        )?;
         let turn_id = result
             .pointer("/turn/id")
             .and_then(Value::as_str)
@@ -500,6 +508,7 @@ fn run_codex_user_turn<W: Write>(
                 HarnessServerError::Protocol("turn/start response missing turn.id".to_string())
             })?
             .to_string();
+        client_turn_id.get_or_insert_with(|| turn_id.clone());
         match codex.read_until_turn_terminal(
             stdout,
             thread_id.as_deref().unwrap_or_default(),
@@ -515,9 +524,9 @@ fn run_codex_user_turn<W: Write>(
                     // Out of retry budget: release the withheld `systemError`
                     // status and error so the client sees the real failure.
                     // This is also the `CODEX_ENGINE_RETRY_MAX=0` fail-fast path.
-                    for value in &withheld {
-                        telemetry.observe_wire_value(value);
-                        codex.citations.write_value(stdout, value)?;
+                    for value in codex.client_views(withheld) {
+                        telemetry.observe_wire_value(&value);
+                        codex.citations.write_value(stdout, &value)?;
                     }
                     return Ok(());
                 }
@@ -527,6 +536,61 @@ fn run_codex_user_turn<W: Write>(
                      retrying ({retries}/{max_retries})"
                 );
                 thread::sleep(retry_backoff(retries));
+            }
+            TurnTermination::TransientProviderError {
+                withheld,
+                streamed,
+                progressed,
+            } => {
+                if progressed {
+                    transient_retries = 0;
+                }
+                if transient_retries >= transient_policy.max_retries {
+                    for value in codex.client_views(withheld) {
+                        telemetry.observe_wire_value(&value);
+                        codex.citations.write_value(stdout, &value)?;
+                    }
+                    return Ok(());
+                }
+                transient_retries += 1;
+                let delay = transient_policy.delay(transient_retries, jitter_unit());
+                eprintln!(
+                    "codex turn hit a transient model provider error; retrying in {}s ({}/{})",
+                    delay.as_secs(),
+                    transient_retries,
+                    transient_policy.max_retries
+                );
+                let notice = provider_retry_notice(
+                    withheld.last().unwrap_or(&Value::Null),
+                    transient_retries,
+                    transient_policy.max_retries,
+                    delay,
+                );
+                if let Some(notice) = codex.client_view(notice) {
+                    telemetry.observe_wire_value(&notice);
+                    codex.citations.write_value(stdout, &notice)?;
+                }
+                match wait_for_provider_retry(delay, active_turn_rx) {
+                    ProviderRetryWait::Interrupted => {
+                        for value in codex.client_views(withheld) {
+                            telemetry.observe_wire_value(&value);
+                            codex.citations.write_value(stdout, &value)?;
+                        }
+                        return Ok(());
+                    }
+                    ProviderRetryWait::Elapsed { steered } => {
+                        let mut next_input = if streamed {
+                            vec![continuation_input()]
+                        } else {
+                            original_input.clone()
+                        };
+                        next_input.extend(steered);
+                        params["input"] = json!(next_input);
+                        if let Some(object) = params.as_object_mut() {
+                            object.remove("clientUserMessageId");
+                        }
+                    }
+                }
             }
         }
     }
@@ -620,7 +684,7 @@ fn start_or_resume_thread<W: Write>(
 
     let id = next_request_id(request_id);
     codex.send_request(id, method, params, traceparent)?;
-    let result = codex.read_response_or_forward(id, stdout, None)?;
+    let result = codex.read_response_or_forward(id, stdout, None, None)?;
     started_codex_thread_from_response(&result, method)
 }
 
@@ -665,6 +729,36 @@ struct CodexJsonRpcChild {
     /// The provider this app-server was launched on. Codex 0.166+ rejects
     /// resume and input for a thread whose provider differs from it.
     model_provider: String,
+    /// While a retried attempt runs under a new codex turn id, clients keep
+    /// seeing the first attempt's id so they track one root turn per request.
+    turn_alias: Option<TurnAlias>,
+}
+
+struct TurnAlias {
+    attempt_turn_id: String,
+    client_turn_id: String,
+}
+
+fn rewrite_for_client(alias: Option<&TurnAlias>, mut value: Value) -> Option<Value> {
+    let Some(alias) = alias else {
+        return Some(value);
+    };
+    let is_attempt_turn = |pointer: &str, value: &Value| {
+        value.pointer(pointer).and_then(Value::as_str) == Some(alias.attempt_turn_id.as_str())
+    };
+    if notification_method(&value) == Some("turn/started")
+        && is_attempt_turn("/params/turn/id", &value)
+    {
+        return None;
+    }
+    for pointer in ["/params/turnId", "/params/turn/id"] {
+        if is_attempt_turn(pointer, &value)
+            && let Some(slot) = value.pointer_mut(pointer)
+        {
+            *slot = Value::String(alias.client_turn_id.clone());
+        }
+    }
+    Some(value)
 }
 
 impl CodexJsonRpcChild {
@@ -719,7 +813,28 @@ impl CodexJsonRpcChild {
             stdout: stdout_rx,
             citations: CodexCitationFilter::default(),
             model_provider: model_provider.to_owned(),
+            turn_alias: None,
         })
+    }
+
+    fn alias_attempt_turn(&mut self, attempt_turn_id: String, client_turn_id: String) {
+        self.turn_alias = Some(TurnAlias {
+            attempt_turn_id,
+            client_turn_id,
+        });
+    }
+
+    fn client_views(&self, values: Vec<Value>) -> Vec<Value> {
+        values
+            .into_iter()
+            .filter_map(|value| self.client_view(value))
+            .collect()
+    }
+
+    /// Rewrites a notification of a retried attempt to carry the turn id the
+    /// client already knows, and drops that attempt's `turn/started`.
+    fn client_view(&self, value: Value) -> Option<Value> {
+        rewrite_for_client(self.turn_alias.as_ref(), value)
     }
 
     fn send_request(
@@ -767,6 +882,7 @@ impl CodexJsonRpcChild {
         expected_id: i64,
         stdout: &mut W,
         thread_id: Option<&str>,
+        client_turn_id: Option<&str>,
     ) -> Result<Value> {
         // Notifications can precede the response that identifies the new thread
         // or turn. Buffer them until ownership is known, including on resume.
@@ -789,8 +905,15 @@ impl CodexJsonRpcChild {
                     .and_then(Value::as_str)
                     .or(thread_id);
                 let turn_id = result.pointer("/turn/id").and_then(Value::as_str);
+                if let (Some(attempt), Some(client)) = (turn_id, client_turn_id)
+                    && attempt != client
+                {
+                    self.alias_attempt_turn(attempt.to_owned(), client.to_owned());
+                }
                 for notification in notifications {
-                    if notification_matches_scope(&notification, thread_id, turn_id) {
+                    if notification_matches_scope(&notification, thread_id, turn_id)
+                        && let Some(notification) = self.client_view(notification)
+                    {
                         self.citations.write_value(stdout, &notification)?;
                     }
                 }
@@ -869,16 +992,27 @@ impl CodexJsonRpcChild {
                 GuardStep::Retry(withheld) => {
                     return Ok(TurnTermination::RetriableEngineError { withheld });
                 }
+                GuardStep::RetryProvider {
+                    withheld,
+                    streamed,
+                    progressed,
+                } => {
+                    return Ok(TurnTermination::TransientProviderError {
+                        withheld,
+                        streamed,
+                        progressed,
+                    });
+                }
                 GuardStep::Forward(values) => {
-                    for value in &values {
-                        telemetry.observe_wire_value(value);
-                        self.citations.write_value(stdout, value)?;
+                    for value in self.client_views(values) {
+                        telemetry.observe_wire_value(&value);
+                        self.citations.write_value(stdout, &value)?;
                     }
                 }
                 GuardStep::ForwardThenDone(values) => {
-                    for value in &values {
-                        telemetry.observe_wire_value(value);
-                        self.citations.write_value(stdout, value)?;
+                    for value in self.client_views(values) {
+                        telemetry.observe_wire_value(&value);
+                        self.citations.write_value(stdout, &value)?;
                     }
                     return Ok(TurnTermination::Done);
                 }
@@ -1005,6 +1139,17 @@ enum TurnTermination {
     /// were withheld so the caller can drop them and re-submit the turn, or
     /// forward them once its retry budget is spent.
     RetriableEngineError { withheld: Vec<Value> },
+    /// The model provider failed the turn with an error that clears on its own
+    /// (rate limit, dropped stream, 5xx) after codex spent its own reconnect
+    /// budget. The terminal `error` (and any deferred `systemError` status) were
+    /// withheld so the caller can back off and continue the turn.
+    TransientProviderError {
+        withheld: Vec<Value>,
+        /// The attempt produced turn output before failing.
+        streamed: bool,
+        /// The attempt completed a model round-trip or item before failing.
+        progressed: bool,
+    },
 }
 
 /// Per-turn notification filter. Sits between codex's stdout and the client so
@@ -1017,8 +1162,10 @@ struct TurnGuard {
     /// followed by a retriable engine error we are going to swallow.
     pending_system_error: Option<Value>,
     /// Set once the turn streams real work (an item or a model round-trip), at
-    /// which point retrying is no longer safe.
+    /// which point replaying the original input is no longer safe.
     streamed: bool,
+    /// Set once the turn completes an item or a model round-trip.
+    progressed: bool,
 }
 
 /// What `read_until_turn_terminal` should do with the events `observe` returns.
@@ -1030,6 +1177,13 @@ enum GuardStep {
     /// Withhold these (retriable) notifications; the caller drops them and
     /// re-submits the turn, or forwards them if it is out of retry budget.
     Retry(Vec<Value>),
+    /// Withhold these (transient provider failure) notifications; the caller
+    /// backs off and continues the turn, or forwards them once out of budget.
+    RetryProvider {
+        withheld: Vec<Value>,
+        streamed: bool,
+        progressed: bool,
+    },
 }
 
 impl TurnGuard {
@@ -1049,6 +1203,19 @@ impl TurnGuard {
             return GuardStep::Retry(withheld);
         }
 
+        if terminal && method == "error" && is_transient_provider_error(&value) {
+            let mut withheld = Vec::new();
+            if let Some(status) = self.pending_system_error.take() {
+                withheld.push(status);
+            }
+            withheld.push(value);
+            return GuardStep::RetryProvider {
+                withheld,
+                streamed: self.streamed,
+                progressed: self.progressed,
+            };
+        }
+
         // We are forwarding `value`; release any held status first to preserve
         // ordering.
         let mut out = Vec::new();
@@ -1056,16 +1223,19 @@ impl TurnGuard {
             out.push(status);
         }
 
-        // Defer a `systemError` status: it usually precedes the engine error,
+        // Defer a `systemError` status: it usually precedes the terminal error,
         // and if we end up retrying we want to drop it rather than flicker a
         // failed status at the client.
-        if !self.streamed && is_system_error_status(&value) {
+        if is_system_error_status(&value) {
             self.pending_system_error = Some(value);
             return GuardStep::Forward(out);
         }
 
         if streams_turn_output(&method) {
             self.streamed = true;
+        }
+        if records_turn_progress(&method) {
+            self.progressed = true;
         }
         out.push(value);
         if terminal {
@@ -1094,6 +1264,203 @@ fn parse_engine_retry_max(raw: Option<&str>) -> u32 {
 fn retry_backoff(retry: u32) -> Duration {
     let shift = retry.saturating_sub(1).min(4);
     Duration::from_millis((500u64 << shift).min(5_000))
+}
+
+const TRANSIENT_RETRY_MAX_DEFAULT: u32 = 6;
+const TRANSIENT_RETRY_BASE_SECS_DEFAULT: u64 = 10;
+const TRANSIENT_RETRY_CAP_SECS: u64 = 120;
+const TRANSIENT_RETRY_JITTER: f64 = 0.25;
+const CONTINUE_PROMPT: &str = "The previous model request failed with a transient provider error \
+    (rate limit or dropped stream). Your conversation history is intact. Continue the task from \
+    where you left off. Do not repeat work that already completed.";
+
+/// Backoff policy for turns that codex failed with a transient model provider
+/// error after exhausting its own reconnect attempts.
+/// `CENTAUR_CODEX_TRANSIENT_RETRY_MAX=0` restores the fail-fast behavior.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TransientRetryPolicy {
+    max_retries: u32,
+    base: Duration,
+}
+
+impl TransientRetryPolicy {
+    fn from_env() -> Self {
+        Self::parse(
+            env::var("CENTAUR_CODEX_TRANSIENT_RETRY_MAX")
+                .ok()
+                .as_deref(),
+            env::var("CENTAUR_CODEX_TRANSIENT_RETRY_BASE_SECS")
+                .ok()
+                .as_deref(),
+        )
+    }
+
+    fn parse(max: Option<&str>, base_secs: Option<&str>) -> Self {
+        Self {
+            max_retries: max
+                .and_then(|raw| raw.trim().parse::<u32>().ok())
+                .unwrap_or(TRANSIENT_RETRY_MAX_DEFAULT),
+            base: Duration::from_secs(
+                base_secs
+                    .and_then(|raw| raw.trim().parse::<u64>().ok())
+                    .unwrap_or(TRANSIENT_RETRY_BASE_SECS_DEFAULT),
+            ),
+        }
+    }
+
+    /// Exponential delay before the `retry`-th attempt, capped, with `jitter`
+    /// in `[-1, 1]` spreading sandboxes that were throttled together.
+    fn delay(&self, retry: u32, jitter: f64) -> Duration {
+        let exponent = retry.saturating_sub(1).min(16);
+        let cap = Duration::from_secs(TRANSIENT_RETRY_CAP_SECS);
+        let unjittered = self
+            .base
+            .saturating_mul(1u32 << exponent)
+            .min(cap)
+            .as_secs_f64();
+        let factor = 1.0 + TRANSIENT_RETRY_JITTER * jitter.clamp(-1.0, 1.0);
+        Duration::from_secs_f64(unjittered * factor)
+    }
+}
+
+fn jitter_unit() -> f64 {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.subsec_nanos())
+        .unwrap_or(0);
+    f64::from(nanos % 2_001) / 1_000.0 - 1.0
+}
+
+fn continuation_input() -> UserInput {
+    UserInput::Text {
+        text: CONTINUE_PROMPT.to_owned(),
+        text_elements: Vec::new(),
+    }
+}
+
+/// Re-states a withheld terminal provider error as the non-terminal
+/// `willRetry` error codex uses for its own reconnects.
+fn provider_retry_notice(original: &Value, attempt: u32, max: u32, delay: Duration) -> Value {
+    let error = original.pointer("/params/error");
+    let message = error
+        .and_then(|error| error.get("message"))
+        .and_then(Value::as_str)
+        .unwrap_or("model provider error");
+    json!({
+        "method": "error",
+        "params": {
+            "error": {
+                "message": format!(
+                    "Model provider error, retrying in {}s ({attempt}/{max})",
+                    delay.as_secs()
+                ),
+                "codexErrorInfo": "other",
+                "additionalDetails": message,
+            },
+            "threadId": original.pointer("/params/threadId").cloned().unwrap_or(Value::Null),
+            "turnId": original.pointer("/params/turnId").cloned().unwrap_or(Value::Null),
+            "willRetry": true,
+        }
+    })
+}
+
+enum ProviderRetryWait {
+    Elapsed { steered: Vec<UserInput> },
+    Interrupted,
+}
+
+/// Sleeps out a provider retry backoff without ignoring the user: an interrupt
+/// abandons the retry, and steering input is folded into the continuation turn.
+fn wait_for_provider_retry(
+    delay: Duration,
+    active_turn_rx: &Receiver<CodexActiveTurnRequest>,
+) -> ProviderRetryWait {
+    const POLL: Duration = Duration::from_millis(100);
+    let mut steered = Vec::new();
+    let mut remaining = delay;
+    loop {
+        while let Ok(request) = active_turn_rx.try_recv() {
+            match request {
+                CodexActiveTurnRequest::Interrupt => return ProviderRetryWait::Interrupted,
+                CodexActiveTurnRequest::Steer { input, .. } => steered.extend(input),
+            }
+        }
+        if remaining.is_zero() {
+            return ProviderRetryWait::Elapsed { steered };
+        }
+        let step = remaining.min(POLL);
+        thread::sleep(step);
+        remaining -= step;
+    }
+}
+
+const NON_TRANSIENT_ERROR_MARKERS: [&str; 6] = [
+    "access denied",
+    "not authorized",
+    "unauthorized",
+    "forbidden",
+    "context window",
+    "invalid",
+];
+
+const TRANSIENT_ERROR_MARKERS: [&str; 5] = [
+    "stream disconnected before completion",
+    "rate limit exceeded",
+    "temporarily unavailable",
+    "connection failed",
+    "idle timeout",
+];
+
+/// True for a terminal `error` caused by the model provider throttling or
+/// dropping the request, which clears without any change to the turn. Codex
+/// reports these as `willRetry:false` once its own reconnect attempts run out.
+fn is_transient_provider_error(value: &Value) -> bool {
+    let Some(error) = value.pointer("/params/error") else {
+        return false;
+    };
+    let text = ["message", "additionalDetails"]
+        .iter()
+        .filter_map(|key| error.get(*key).and_then(Value::as_str))
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    if NON_TRANSIENT_ERROR_MARKERS
+        .iter()
+        .any(|marker| text.contains(marker))
+    {
+        return false;
+    }
+    let message_is_transient = || {
+        TRANSIENT_ERROR_MARKERS
+            .iter()
+            .any(|marker| text.contains(marker))
+    };
+    match error.get("codexErrorInfo") {
+        Some(Value::String(kind)) => match kind.as_str() {
+            "rateLimitExceeded"
+            | "serverOverloaded"
+            | "internalServerError"
+            | "httpConnectionFailed"
+            | "responseStreamConnectionFailed"
+            | "responseStreamDisconnected" => true,
+            "other" => message_is_transient(),
+            _ => false,
+        },
+        Some(Value::Object(info)) => info.keys().any(|kind| {
+            matches!(
+                kind.as_str(),
+                "httpConnectionFailed"
+                    | "responseStreamConnectionFailed"
+                    | "responseStreamDisconnected"
+            )
+        }),
+        _ => message_is_transient(),
+    }
+}
+
+/// Notifications that show the model completed a round-trip or an item.
+fn records_turn_progress(method: &str) -> bool {
+    method == "item/completed" || method == "thread/tokenUsage/updated"
 }
 
 /// True for codex's transient "engine warming up" failure, which surfaces as a
@@ -1351,7 +1718,7 @@ mod tests {
         let mut forwarded = Vec::new();
         for (value, terminal) in events {
             match guard.observe(value, terminal) {
-                GuardStep::Retry(withheld) => {
+                GuardStep::Retry(withheld) | GuardStep::RetryProvider { withheld, .. } => {
                     return (methods(&forwarded), Some(methods(&withheld)));
                 }
                 GuardStep::Forward(values) => forwarded.extend(values),
@@ -1503,6 +1870,236 @@ mod tests {
         });
         assert!(!is_terminal_notification(&retryable, "thread-1", "turn-1"));
         assert!(is_terminal_notification(&exhausted, "thread-1", "turn-1"));
+    }
+
+    fn retried_attempt_alias() -> TurnAlias {
+        TurnAlias {
+            attempt_turn_id: "turn-2".to_owned(),
+            client_turn_id: "turn-1".to_owned(),
+        }
+    }
+
+    #[test]
+    fn retried_attempt_notifications_carry_the_first_turn_id() {
+        let alias = retried_attempt_alias();
+        let delta = json!({
+            "method": "item/agentMessage/delta",
+            "params": { "threadId": "thread-1", "turnId": "turn-2", "delta": "x" }
+        });
+        let completed = json!({
+            "method": "turn/completed",
+            "params": { "threadId": "thread-1", "turn": { "id": "turn-2", "status": "completed" } }
+        });
+        let other_thread_turn = json!({
+            "method": "turn/completed",
+            "params": { "threadId": "child", "turn": { "id": "turn-child", "status": "completed" } }
+        });
+
+        let delta = rewrite_for_client(Some(&alias), delta).expect("delta forwarded");
+        assert_eq!(delta.pointer("/params/turnId"), Some(&json!("turn-1")));
+        let completed = rewrite_for_client(Some(&alias), completed).expect("completion forwarded");
+        assert_eq!(completed.pointer("/params/turn/id"), Some(&json!("turn-1")));
+        let untouched = rewrite_for_client(Some(&alias), other_thread_turn.clone());
+        assert_eq!(untouched, Some(other_thread_turn));
+    }
+
+    #[test]
+    fn retried_attempt_turn_started_is_not_forwarded() {
+        let started = json!({
+            "method": "turn/started",
+            "params": { "threadId": "thread-1", "turn": { "id": "turn-2" } }
+        });
+        assert_eq!(
+            rewrite_for_client(Some(&retried_attempt_alias()), started.clone()),
+            None
+        );
+        assert_eq!(rewrite_for_client(None, started.clone()), Some(started));
+    }
+
+    fn terminal_error(info: Value, message: &str) -> Value {
+        json!({
+            "method": "error",
+            "params": {
+                "error": {
+                    "codexErrorInfo": info,
+                    "message": message,
+                    "additionalDetails": null
+                },
+                "threadId": "thread-1",
+                "turnId": "turn-1",
+                "willRetry": false
+            }
+        })
+    }
+
+    fn rate_limit_error() -> Value {
+        terminal_error(
+            json!("rateLimitExceeded"),
+            "rate limit exceeded: The service is temporarily unavailable.",
+        )
+    }
+
+    #[test]
+    fn classifies_transient_provider_errors() {
+        assert!(is_transient_provider_error(&rate_limit_error()));
+        for message in [
+            "stream disconnected before completion: Incomplete response returned, reason: unknown",
+            "stream disconnected before completion: idle timeout waiting for SSE",
+            "stream disconnected before completion: The server had an error while processing your request. Sorry about that!",
+        ] {
+            assert!(
+                is_transient_provider_error(&terminal_error(json!("other"), message)),
+                "{message}"
+            );
+        }
+        assert!(is_transient_provider_error(&terminal_error(
+            json!({ "responseStreamDisconnected": { "httpStatusCode": null } }),
+            "Reconnecting... 5/5",
+        )));
+    }
+
+    #[test]
+    fn does_not_classify_permanent_provider_errors() {
+        assert!(!is_transient_provider_error(&terminal_error(
+            json!("other"),
+            "stream disconnected before completion: Access denied: web search is not authorized for this identity.",
+        )));
+        assert!(!is_transient_provider_error(&terminal_error(
+            json!("usageLimitExceeded"),
+            "You've hit your usage limit.",
+        )));
+        assert!(!is_transient_provider_error(&terminal_error(
+            json!("other"),
+            "boom"
+        )));
+        assert!(!is_transient_provider_error(&engine_error()));
+        assert!(!is_transient_provider_error(&json!({
+            "method": "error",
+            "params": {}
+        })));
+    }
+
+    #[test]
+    fn withholds_provider_error_after_output_with_progress_flags() {
+        let mut guard = TurnGuard::default();
+        for event in [
+            json!({ "method": "item/started", "params": {} }),
+            json!({ "method": "item/completed", "params": {} }),
+            system_error_status(),
+        ] {
+            assert!(matches!(guard.observe(event, false), GuardStep::Forward(_)));
+        }
+        match guard.observe(rate_limit_error(), true) {
+            GuardStep::RetryProvider {
+                withheld,
+                streamed,
+                progressed,
+            } => {
+                assert_eq!(methods(&withheld), vec!["thread/status/changed", "error"]);
+                assert!(streamed);
+                assert!(progressed);
+            }
+            _ => panic!("expected a provider retry"),
+        }
+    }
+
+    #[test]
+    fn provider_error_before_output_is_not_progress() {
+        let mut guard = TurnGuard::default();
+        match guard.observe(rate_limit_error(), true) {
+            GuardStep::RetryProvider {
+                streamed,
+                progressed,
+                ..
+            } => {
+                assert!(!streamed);
+                assert!(!progressed);
+            }
+            _ => panic!("expected a provider retry"),
+        }
+    }
+
+    #[test]
+    fn permanent_error_is_forwarded_not_retried() {
+        let permanent = terminal_error(
+            json!("other"),
+            "stream disconnected before completion: Access denied: web search is not authorized",
+        );
+        let (forwarded, withheld) = drive(vec![(turn_started(), false), (permanent, true)]);
+        assert_eq!(withheld, None);
+        assert_eq!(forwarded, vec!["turn/started", "error"]);
+    }
+
+    #[test]
+    fn transient_retry_policy_parses_env_values() {
+        let default = TransientRetryPolicy::parse(None, None);
+        assert_eq!(default.max_retries, 6);
+        assert_eq!(default.base, Duration::from_secs(10));
+        let custom = TransientRetryPolicy::parse(Some(" 3 "), Some("2"));
+        assert_eq!(custom.max_retries, 3);
+        assert_eq!(custom.base, Duration::from_secs(2));
+        assert_eq!(TransientRetryPolicy::parse(Some("0"), None).max_retries, 0);
+        assert_eq!(TransientRetryPolicy::parse(Some("x"), Some("y")), default);
+    }
+
+    #[test]
+    fn transient_retry_delay_doubles_caps_and_jitters() {
+        let policy = TransientRetryPolicy::parse(None, None);
+        assert_eq!(policy.delay(1, 0.0), Duration::from_secs(10));
+        assert_eq!(policy.delay(2, 0.0), Duration::from_secs(20));
+        assert_eq!(policy.delay(3, 0.0), Duration::from_secs(40));
+        assert_eq!(policy.delay(4, 0.0), Duration::from_secs(80));
+        assert_eq!(policy.delay(5, 0.0), Duration::from_secs(120));
+        assert_eq!(policy.delay(99, 0.0), Duration::from_secs(120));
+        assert_eq!(policy.delay(1, 1.0), Duration::from_millis(12_500));
+        assert_eq!(policy.delay(1, -1.0), Duration::from_millis(7_500));
+        assert_eq!(policy.delay(1, 9.0), policy.delay(1, 1.0));
+    }
+
+    #[test]
+    fn retry_notice_is_non_terminal_and_names_the_failure() {
+        let notice = provider_retry_notice(&rate_limit_error(), 2, 6, Duration::from_secs(20));
+        assert!(error_notification_will_retry(&notice));
+        assert!(!is_terminal_notification(&notice, "thread-1", "turn-1"));
+        assert_eq!(
+            notice
+                .pointer("/params/error/message")
+                .and_then(Value::as_str),
+            Some("Model provider error, retrying in 20s (2/6)")
+        );
+        assert_eq!(
+            notice
+                .pointer("/params/error/additionalDetails")
+                .and_then(Value::as_str),
+            Some("rate limit exceeded: The service is temporarily unavailable.")
+        );
+        assert_eq!(
+            notice.pointer("/params/turnId").and_then(Value::as_str),
+            Some("turn-1")
+        );
+    }
+
+    #[test]
+    fn provider_retry_wait_honors_interrupt_and_collects_steering() {
+        let (tx, rx) = mpsc::channel();
+        tx.send(CodexActiveTurnRequest::Steer {
+            input: vec![UserInput::Text {
+                text: "also check X".to_string(),
+                text_elements: Vec::new(),
+            }],
+            client_user_message_id: None,
+            traceparent: None,
+        })
+        .unwrap();
+        match wait_for_provider_retry(Duration::from_millis(150), &rx) {
+            ProviderRetryWait::Elapsed { steered } => assert_eq!(steered.len(), 1),
+            ProviderRetryWait::Interrupted => panic!("unexpected interrupt"),
+        }
+        tx.send(CodexActiveTurnRequest::Interrupt).unwrap();
+        assert!(matches!(
+            wait_for_provider_retry(Duration::from_secs(30), &rx),
+            ProviderRetryWait::Interrupted
+        ));
     }
 
     #[test]

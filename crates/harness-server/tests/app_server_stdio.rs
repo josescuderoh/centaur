@@ -323,6 +323,160 @@ fn fake_claude_subagent_sidechain_stop_does_not_complete_the_turn() {
 }
 
 #[test]
+fn fake_codex_blocks_mode_continues_turn_after_transient_provider_error() {
+    let fake_codex = temp_path("fake-provider-retry-codex.sh");
+    let fake_codex_log = temp_path("fake-provider-retry-codex-requests.jsonl");
+    write_executable(
+        &fake_codex,
+        fake_codex_provider_retry_script(&fake_codex_log, true),
+    );
+
+    let mut bridge = BridgeProcess::spawn_harness_blocks_envs(
+        Harness::Codex,
+        None,
+        Some((
+            "CODEX_BIN",
+            fake_codex.to_str().expect("utf-8 fake codex path"),
+        )),
+        &[("CENTAUR_CODEX_TRANSIENT_RETRY_BASE_SECS", "0")],
+    );
+    let turn = bridge.run_blocks_user_turn("long running task", Duration::from_secs(15));
+    let stdout_lines = bridge.finish_successfully();
+
+    assert_completed_turn(&turn);
+    assert_eq!(turn.text_from_deltas, "resumed");
+    assert_single_client_turn_id(&stdout_lines, "turn-1");
+    assert_eq!(
+        turn.methods.iter().filter(|m| *m == "turn/started").count(),
+        1,
+        "retried attempt's turn/started leaked: {:?}",
+        turn.methods
+    );
+    assert_eq!(
+        turn.methods
+            .iter()
+            .filter(|m| *m == "turn/completed")
+            .count(),
+        1,
+        "stale turn/completed leaked: {:?}",
+        turn.methods
+    );
+    assert!(
+        !turn.methods.contains(&"thread/status/changed".to_string()),
+        "systemError status of a retried failure leaked: {:?}",
+        turn.methods
+    );
+
+    let requests = std::fs::read_to_string(&fake_codex_log).expect("read fake codex request log");
+    let turn_starts: Vec<Value> = requests
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).expect("fake codex request JSON"))
+        .filter(|value| value.get("method").and_then(Value::as_str) == Some("turn/start"))
+        .collect();
+    assert_eq!(turn_starts.len(), 2, "requests={requests}");
+    assert_eq!(
+        turn_starts[0]
+            .pointer("/params/input/0/text")
+            .and_then(Value::as_str),
+        Some("long running task")
+    );
+    let continuation = turn_starts[1]
+        .pointer("/params/input/0/text")
+        .and_then(Value::as_str)
+        .expect("continuation text");
+    assert!(continuation.contains("Continue the task"), "{continuation}");
+
+    let _ = std::fs::remove_file(fake_codex);
+    let _ = std::fs::remove_file(fake_codex_log);
+}
+
+#[test]
+fn fake_codex_blocks_mode_exhausted_provider_retry_fails_under_the_first_turn_id() {
+    let fake_codex = temp_path("fake-provider-exhausted-codex.sh");
+    let fake_codex_log = temp_path("fake-provider-exhausted-codex-requests.jsonl");
+    write_executable(
+        &fake_codex,
+        fake_codex_provider_retry_script(&fake_codex_log, false),
+    );
+
+    let mut bridge = BridgeProcess::spawn_harness_blocks_envs(
+        Harness::Codex,
+        None,
+        Some((
+            "CODEX_BIN",
+            fake_codex.to_str().expect("utf-8 fake codex path"),
+        )),
+        &[
+            ("CENTAUR_CODEX_TRANSIENT_RETRY_BASE_SECS", "0"),
+            ("CENTAUR_CODEX_TRANSIENT_RETRY_MAX", "1"),
+        ],
+    );
+    bridge.send(json!({
+        "type": "user",
+        "thread_key": "slack:C123:123.456",
+        "trace_metadata": { "source": "slackbotv2", "action": "execute" },
+        "message": {
+            "role": "user",
+            "content": [{"type": "text", "text": "long running task"}],
+        },
+    }));
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let value = bridge.read_json(deadline);
+        if value.get("method").and_then(Value::as_str) == Some("error")
+            && value.pointer("/params/willRetry").and_then(Value::as_bool) == Some(false)
+        {
+            break;
+        }
+    }
+    let stdout_lines = bridge.finish_successfully();
+
+    assert_single_client_turn_id(&stdout_lines, "turn-1");
+    let notifications: Vec<Value> = stdout_lines
+        .iter()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .collect();
+    let methods: Vec<&str> = notifications
+        .iter()
+        .filter_map(|value| value.get("method").and_then(Value::as_str))
+        .collect();
+    assert!(
+        !methods.contains(&"turn/completed"),
+        "failed run must not complete: {methods:?}"
+    );
+    let retry_notices = notifications
+        .iter()
+        .filter(|value| {
+            value.get("method").and_then(Value::as_str) == Some("error")
+                && value.pointer("/params/willRetry").and_then(Value::as_bool) == Some(true)
+        })
+        .count();
+    assert_eq!(retry_notices, 1, "methods={methods:?}");
+
+    let _ = std::fs::remove_file(fake_codex);
+    let _ = std::fs::remove_file(fake_codex_log);
+}
+
+fn assert_single_client_turn_id(stdout_lines: &[String], expected: &str) {
+    let mut seen = std::collections::BTreeSet::new();
+    for line in stdout_lines {
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        for pointer in ["/params/turnId", "/params/turn/id"] {
+            if let Some(id) = value.pointer(pointer).and_then(Value::as_str) {
+                seen.insert(id.to_owned());
+            }
+        }
+    }
+    assert_eq!(
+        seen.into_iter().collect::<Vec<_>>(),
+        vec![expected.to_owned()],
+        "client saw more than one turn id: {stdout_lines:?}"
+    );
+}
+
+#[test]
 fn fake_codex_blocks_mode_uses_openrouter_provider_when_model_is_configured() {
     let fake_codex = temp_path("fake-openrouter-codex.sh");
     let fake_codex_log = temp_path("fake-openrouter-codex-requests.jsonl");
@@ -3483,6 +3637,177 @@ done
 "#,
     );
     script
+}
+
+#[test]
+fn fake_codex_blocks_mode_retry_events_before_turn_start_response_keep_the_first_turn_id() {
+    for succeed_on_retry in [true, false] {
+        let fake_codex = temp_path("fake-provider-early-events-codex.sh");
+        let fake_codex_log = temp_path("fake-provider-early-events-codex-requests.jsonl");
+        write_executable(
+            &fake_codex,
+            retry_response_after_started(&fake_codex_provider_retry_script(
+                &fake_codex_log,
+                succeed_on_retry,
+            )),
+        );
+
+        let mut bridge = BridgeProcess::spawn_harness_blocks_envs(
+            Harness::Codex,
+            None,
+            Some((
+                "CODEX_BIN",
+                fake_codex.to_str().expect("utf-8 fake codex path"),
+            )),
+            &[
+                ("CENTAUR_CODEX_TRANSIENT_RETRY_BASE_SECS", "0"),
+                ("CENTAUR_CODEX_TRANSIENT_RETRY_MAX", "1"),
+            ],
+        );
+        bridge.send(json!({
+            "type": "user",
+            "thread_key": "slack:C123:123.456",
+            "trace_metadata": { "source": "slackbotv2", "action": "execute" },
+            "message": {
+                "role": "user",
+                "content": [{"type": "text", "text": "long running task"}],
+            },
+        }));
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let value = bridge.read_json(deadline);
+            let method = value.get("method").and_then(Value::as_str);
+            let finished = if succeed_on_retry {
+                method == Some("turn/completed")
+                    && value.pointer("/params/turn/status").and_then(Value::as_str)
+                        == Some("completed")
+            } else {
+                method == Some("error")
+                    && value.pointer("/params/willRetry").and_then(Value::as_bool) == Some(false)
+            };
+            if finished {
+                break;
+            }
+        }
+        let stdout_lines = bridge.finish_successfully();
+
+        assert_single_client_turn_id(&stdout_lines, "turn-1");
+        let methods: Vec<String> = stdout_lines
+            .iter()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter_map(|value| {
+                value
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .collect();
+        assert_eq!(
+            methods.iter().filter(|m| *m == "turn/started").count(),
+            1,
+            "retried attempt's turn/started leaked (succeed_on_retry={succeed_on_retry}): {methods:?}"
+        );
+        let completions = methods.iter().filter(|m| *m == "turn/completed").count();
+        assert_eq!(
+            completions,
+            usize::from(succeed_on_retry),
+            "succeed_on_retry={succeed_on_retry}: {methods:?}"
+        );
+
+        let _ = std::fs::remove_file(fake_codex);
+        let _ = std::fs::remove_file(fake_codex_log);
+    }
+}
+
+fn retry_response_after_started(script: &str) -> String {
+    let response = r#"printf '{"id":%s,"result":{"turn":{"id":"turn-2"}}}\n' "$id""#;
+    let retried_start =
+        r#""turn":{"id":"turn-2","items":[],"itemsView":"full","status":"inProgress""#;
+    let response_line = script
+        .lines()
+        .find(|line| line.contains(response))
+        .expect("retry response line");
+    let started_line = script
+        .lines()
+        .find(|line| line.contains(retried_start))
+        .expect("retried turn/started line");
+    let without = script.replacen(&format!("{response_line}\n"), "", 1);
+    without.replacen(
+        &format!("{started_line}\n"),
+        &format!("{started_line}\n{response_line}\n"),
+        1,
+    )
+}
+
+fn fake_codex_provider_retry_script(log_path: &Path, succeed_on_retry: bool) -> String {
+    let mut script = String::new();
+    script.push_str("#!/bin/sh\n");
+    script.push_str("log=");
+    script.push_str(&shell_quote(log_path));
+    script.push_str(
+        r#"
+touch "$log"
+if [ "${1:-}" = "app-server" ] && [ "${2:-}" = "--help" ]; then
+  printf '%s\n' '--listen stdio://'
+  exit 0
+fi
+
+request_id() {
+  printf '%s' "$1" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p'
+}
+
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$log"
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"id":%s,"result":{"userAgent":"fake-codex"}}\n' "$(request_id "$line")"
+      ;;
+    *'"method":"thread/start"'*)
+      printf '{"id":%s,"result":{"thread":{"id":"thread-1"}}}\n' "$(request_id "$line")"
+      ;;
+    *'"method":"turn/start"'*)
+      id=$(request_id "$line")
+      attempt=$(grep -c '"method":"turn/start"' "$log")
+      if [ "$attempt" = "1" ]; then
+        printf '{"id":%s,"result":{"turn":{"id":"turn-1"}}}\n' "$id"
+        printf '%s\n' '{"method":"turn/started","params":{"threadId":"thread-1","turn":{"id":"turn-1","items":[],"itemsView":"full","status":"inProgress","error":null,"startedAt":1,"completedAt":null,"durationMs":null}}}'
+        printf '%s\n' '{"method":"item/completed","params":{"threadId":"thread-1","turnId":"turn-1","item":{"type":"agentMessage","id":"answer-0","text":"partial","phase":null,"memoryCitation":null},"completedAtMs":2}}'
+        printf '%s\n' '{"method":"thread/status/changed","params":{"threadId":"thread-1","status":{"type":"systemError"}}}'
+        printf '%s\n' '{"method":"error","params":{"error":{"message":"rate limit exceeded: The service is temporarily unavailable.","codexErrorInfo":"rateLimitExceeded","additionalDetails":null},"threadId":"thread-1","turnId":"turn-1","willRetry":false}}'
+      else
+        printf '{"id":%s,"result":{"turn":{"id":"turn-2"}}}\n' "$id"
+        printf '%s\n' '{"method":"turn/completed","params":{"threadId":"thread-1","turn":{"id":"turn-1","items":[],"itemsView":"full","status":"failed","error":null,"startedAt":1,"completedAt":3,"durationMs":2}}}'
+        printf '%s\n' '{"method":"turn/started","params":{"threadId":"thread-1","turn":{"id":"turn-2","items":[],"itemsView":"full","status":"inProgress","error":null,"startedAt":3,"completedAt":null,"durationMs":null}}}'
+        printf '%s\n' '{"method":"item/agentMessage/delta","params":{"threadId":"thread-1","turnId":"turn-2","itemId":"answer-1","delta":"resumed"}}'
+        printf '%s\n' '{"method":"item/completed","params":{"threadId":"thread-1","turnId":"turn-2","item":{"type":"agentMessage","id":"answer-1","text":"resumed","phase":null,"memoryCitation":null},"completedAtMs":4}}'
+        printf '%s\n' '{"method":"turn/completed","params":{"threadId":"thread-1","turn":{"id":"turn-2","items":[{"type":"agentMessage","id":"answer-1","text":"resumed","phase":null,"memoryCitation":null}],"itemsView":"full","status":"completed","error":null,"startedAt":3,"completedAt":4,"durationMs":1}}}'
+      fi
+      ;;
+    *)
+      printf '%s\n' "unexpected request: $line" >&2
+      exit 65
+      ;;
+  esac
+done
+"#,
+    );
+    if succeed_on_retry {
+        return script;
+    }
+    let retry_success_lines: String = script
+        .lines()
+        .filter(|line| {
+            line.contains(r#""turnId":"turn-2""#) && line.contains("item/agentMessage/delta")
+                || line.contains(r#""id":"answer-1""#)
+                || line.contains(r#""turn":{"id":"turn-2","items":[{"#)
+        })
+        .map(|line| format!("{line}\n"))
+        .collect();
+    assert!(!retry_success_lines.is_empty());
+    script.replace(
+        &retry_success_lines,
+        "        printf '%s\\n' '{\"method\":\"error\",\"params\":{\"error\":{\"message\":\"stream disconnected before completion: Incomplete response returned, reason: unknown\",\"codexErrorInfo\":{\"responseStreamDisconnected\":{\"httpStatusCode\":null}},\"additionalDetails\":null},\"threadId\":\"thread-1\",\"turnId\":\"turn-2\",\"willRetry\":false}}'\n",
+    )
 }
 
 fn fake_codex_interruptible_app_server_script(log_path: &Path) -> String {
